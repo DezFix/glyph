@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/DezFix/glyph"
+
+[workspace.dependencies]
+glyph-core = { path = "crates/glyph-core" }
+glyph-pdf = { path = "crates/glyph-pdf" }
+glyph-ocr = { path = "crates/glyph-ocr" }
+glyph-export = { path = "crates/glyph-export" }
+glyph-convert = { path = "crates/glyph-convert" }
+thiserror = "2"
+anyhow = "1"
+lopdf = "0.47"
+docx-rs = "0.4"
+clap = { version = "4", features = ["derive"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

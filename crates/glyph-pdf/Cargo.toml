@@ -1,0 +1,10 @@
+[package]
+name = "glyph-pdf"
+description = "Чтение PDF для Glyph: текстовый слой, размеры страниц"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glyph-core.workspace = true
+lopdf.workspace = true

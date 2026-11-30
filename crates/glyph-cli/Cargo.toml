@@ -1,0 +1,16 @@
+[package]
+name = "glyph-cli"
+description = "Консольная утилита Glyph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "glyph"
+path = "src/main.rs"
+
+[dependencies]
+glyph-core.workspace = true
+glyph-convert.workspace = true
+anyhow.workspace = true
+clap.workspace = true

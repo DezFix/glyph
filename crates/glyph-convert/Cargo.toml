@@ -1,0 +1,16 @@
+[package]
+name = "glyph-convert"
+description = "Модуль Glyph «OCR и конвертер»: PDF → DOCX/TXT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glyph-core.workspace = true
+glyph-pdf.workspace = true
+glyph-ocr.workspace = true
+glyph-export.workspace = true
+
+[dev-dependencies]
+lopdf.workspace = true
+docx-rs.workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "glyph-export"
+description = "Экспорт документа Glyph в DOCX и TXT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glyph-core.workspace = true
+docx-rs.workspace = true
