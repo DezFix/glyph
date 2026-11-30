@@ -24,7 +24,7 @@ pub struct Convert {
 
 impl Default for Convert {
     fn default() -> Self {
-        Self::new(Box::new(glyph_ocr::NotInstalled))
+        Self::new(glyph_ocr::default_engine())
     }
 }
 

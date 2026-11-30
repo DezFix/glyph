@@ -4,7 +4,9 @@
 //! эталонах букв, которые программа рисует из шрифтов, и словарях.
 
 pub mod binarize;
+pub mod classify;
 pub mod components;
+mod engine;
 mod layout;
 pub mod prep;
 pub mod raster;
@@ -13,6 +15,7 @@ pub mod skew;
 
 use glyph_core::{Block, Error, Rect, Result, Word};
 
+pub use engine::TemplateEngine;
 pub use glyph_core::Image;
 pub use layout::blocks_from_lines;
 
@@ -98,7 +101,7 @@ pub trait OcrEngine: Send + Sync {
 
 /// Движок, которым пользуются CLI, окно и стенд замера.
 pub fn default_engine() -> Box<dyn OcrEngine> {
-    Box::new(NotInstalled)
+    Box::new(TemplateEngine::default())
 }
 
 /// Заглушка, пока движок распознавания не готов: честно сообщает об этом.

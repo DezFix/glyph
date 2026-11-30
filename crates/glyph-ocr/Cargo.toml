@@ -7,4 +7,6 @@ license.workspace = true
 
 [dependencies]
 glyph-core.workspace = true
+glyph-fonts.workspace = true
+fontdue.workspace = true
 image.workspace = true

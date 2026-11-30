@@ -437,6 +437,28 @@ mod tests {
     }
 
     #[test]
+    fn default_engine_reads_clean_pages() {
+        let c = &conditions()[..1];
+        let rows = run(
+            glyph_ocr::default_engine().as_ref(),
+            c,
+            &["ru", "uk", "en"],
+            None,
+        )
+        .unwrap();
+        for r in rows {
+            assert!(r.error.is_none(), "{r:?}");
+            assert!(
+                r.cer < 0.01,
+                "{} / {}: CER {:.3}",
+                r.condition,
+                r.lang,
+                r.cer
+            );
+        }
+    }
+
+    #[test]
     fn prep_on_clean_page_matches_truth() {
         let c = &conditions()[..1];
         let rows = run_prep(c, &["uk"], None).unwrap();

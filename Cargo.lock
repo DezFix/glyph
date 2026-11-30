@@ -1851,7 +1851,9 @@ dependencies = [
 name = "glyph-ocr"
 version = "0.1.0"
 dependencies = [
+ "fontdue",
  "glyph-core",
+ "glyph-fonts",
  "image",
 ]
 

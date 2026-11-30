@@ -53,7 +53,7 @@ impl Bbox {
             y1: c.y1,
         }
     }
-    fn union(self, o: Bbox) -> Self {
+    pub fn union(self, o: Bbox) -> Self {
         Self {
             x0: self.x0.min(o.x0),
             y0: self.y0.min(o.y0),
@@ -143,6 +143,32 @@ fn median(v: &mut [f32]) -> f32 {
     *v.select_nth_unstable_by(mid, f32::total_cmp).1
 }
 
+/// Во сколько раз заглавная выше строчной (Times/Arial — 1.3–1.45).
+const CAP_TO_X: f32 = 1.38;
+
+/// x-высота по высотам букв строки: мода, при малой выборке — медиана.
+fn x_height_of(hs: &[u32]) -> Option<f32> {
+    if hs.is_empty() {
+        return None;
+    }
+    if hs.len() < 8 {
+        let mut v: Vec<f32> = hs.iter().map(|&h| h as f32).collect();
+        return Some(median(&mut v));
+    }
+    let max = *hs.iter().max().expect("не пусто") as usize;
+    let mut count = vec![0u32; max + 1];
+    for &h in hs {
+        count[h as usize] += 1;
+    }
+    // При равенстве — меньшая высота.
+    let (h, _) = count
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(&a.0)))
+        .expect("не пусто");
+    Some(h as f32)
+}
+
 pub fn segment(ink: &Bitmap, p: Params) -> Segmentation {
     let labels = label(ink);
     let comps = &labels.comps;
@@ -210,6 +236,9 @@ pub fn segment(ink: &Bitmap, p: Params) -> Segmentation {
         bbox: Bbox,
         baseline: f32,
         x_height: f32,
+        /// Высота, от которой считается промежуток между словами: у строк
+        /// из заглавных — высота заглавной (буквы там и стоят шире).
+        gap_height: f32,
         members: Vec<usize>,
     }
     let mut protos: Vec<Proto> = groups
@@ -222,18 +251,21 @@ pub fn segment(ink: &Bitmap, p: Params) -> Segmentation {
                 .expect("в цепочке есть области");
             let mut bottoms: Vec<f32> = members.iter().map(|&i| comps[i].y1 as f32 + 1.0).collect();
             let baseline = median(&mut bottoms);
-            // x-высота: медиана высот букв, стоящих на базовой линии.
-            let mut hs: Vec<f32> = members
+            // x-высота: самая частая высота букв, стоящих на базовой линии.
+            // Строчные — самый многочисленный класс; медиана сдвигается
+            // вверх заглавными, «l», «d» и выносами круглых «о», «с».
+            let hs: Vec<u32> = members
                 .iter()
                 .map(|&i| &comps[i])
                 .filter(|c| ((c.y1 as f32 + 1.0) - baseline).abs() <= 0.12 * th)
-                .map(|c| c.height() as f32)
+                .map(|c| c.height())
                 .collect();
-            let x_height = if hs.is_empty() { th } else { median(&mut hs) };
+            let x_height = x_height_of(&hs).unwrap_or(th);
             Proto {
                 bbox,
                 baseline,
                 x_height,
+                gap_height: x_height,
                 members,
             }
         })
@@ -316,7 +348,46 @@ pub fn segment(ink: &Bitmap, p: Params) -> Segmentation {
             None => merged.push(pr),
         }
     }
-    let protos = merged;
+    let mut protos = merged;
+
+    // Строки из одних заглавных («ДОГОВОР ПОСТАВКИ»): самая частая высота
+    // в них — высота заглавной, и по ней все буквы выглядели бы
+    // строчными. Признак: x-высота заметно больше, чем у страницы, и
+    // выше неё в строке почти ничего нет (в обычной строке над строчными
+    // поднимаются заглавные, «б», «l», цифры).
+    let on_base = |l: &Proto| -> Vec<u32> {
+        l.members
+            .iter()
+            .filter(|&&i| kinds[i] == Kind::Body)
+            .map(|&i| &comps[i])
+            .filter(|c| ((c.y1 as f32 + 1.0) - l.baseline).abs() <= 0.12 * th)
+            .map(|c| c.height())
+            .collect()
+    };
+    let mut weighted: Vec<(f32, usize)> = protos
+        .iter()
+        .map(|l| (l.x_height, on_base(l).len()))
+        .filter(|&(_, n)| n >= 8)
+        .collect();
+    weighted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let total: usize = weighted.iter().map(|w| w.1).sum();
+    let mut acc = 0;
+    let page_xh = weighted.iter().find_map(|&(xh, n)| {
+        acc += n;
+        (acc * 2 >= total).then_some(xh)
+    });
+    if let Some(page_xh) = page_xh {
+        for l in &mut protos {
+            let hs = on_base(l);
+            if hs.len() < 3 || l.x_height < 1.25 * page_xh {
+                continue;
+            }
+            let tall = hs.iter().filter(|&&h| h as f32 > 1.2 * l.x_height).count();
+            if (tall as f32) < 0.05 * hs.len() as f32 {
+                l.x_height /= CAP_TO_X;
+            }
+        }
+    }
 
     // 4–5. Буквы и слова в каждой строке.
     let mut lines: Vec<TextLine> = protos
@@ -384,7 +455,7 @@ pub fn segment(ink: &Bitmap, p: Params) -> Segmentation {
             for g in &mut glyphs {
                 g.cuts = cut_candidates(&labels, g, pr.x_height);
             }
-            let gap_limit = p.word_gap * pr.x_height;
+            let gap_limit = p.word_gap * pr.gap_height;
             let mut words: Vec<Word> = Vec::new();
             let mut right_edge = 0u32;
             for g in glyphs {
