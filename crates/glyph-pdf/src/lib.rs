@@ -33,6 +33,7 @@ pub fn read(path: &Path, progress: &mut dyn Progress) -> Result<Document> {
                 .into_iter()
                 .map(|p| Block::paragraph(&p, Source::TextLayer))
                 .collect(),
+            image: None,
         });
     }
     progress.step(total, total, "готово");

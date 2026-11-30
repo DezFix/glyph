@@ -12,6 +12,8 @@ glyph convert договор.pdf -o текст.txt    # только текст
 glyph tools                               # список модулей
 ```
 
+Без терминала: перетащите PDF или картинку (можно несколько) на `glyph.exe` — рядом появится `.docx`, окно дождётся Enter. Двойной клик по `glyph.exe` показывает справку.
+
 ## OCR-модели
 
 Программа ищет рядом с `glyph.exe`:
@@ -27,7 +29,11 @@ models/
 
 Пути можно задать флагами `--models` и `--ort` или переменными `GLYPH_MODELS` и `GLYPH_ORT`.
 
-`python scripts/fetch-runtime.py` скачивает из PyPI ONNX Runtime и модели PP-OCRv3 (латиница + китайский). **Для русского** нужна кириллическая модель распознавания PaddleOCR (`eslav_PP-OCRv5_mobile_rec` или `cyrillic_PP-OCRv3_rec`), сконвертированная в ONNX (`paddle2onnx`), и её словарь. Положите их как `models/rec.onnx` и `models/rec_dict.txt`; `det.onnx` подходит для любого языка.
+`python scripts/fetch-runtime.py` скачивает из PyPI ONNX Runtime и модели PP-OCRv3 (латиница + китайский). **Для русского, украинского и английского** нужна модель распознавания PaddleOCR `eslav_PP-OCRv5_mobile_rec`, сконвертированная в ONNX (`paddle2onnx`), и её словарь `ppocrv5_eslav_dict.txt`. Положите их как `models/rec.onnx` и `models/rec_dict.txt`; `det.onnx` подходит для любого языка.
+
+Почему eslav, а не `cyrillic_PP-OCRv3_rec`: в словаре eslav есть все буквы трёх языков (і ї є ґ, ё ъ ы э, полная латиница), а также `№`, `« »` и апостроф `’`. В словаре cyrillic нет `ї`, `№` и кавычек-ёлочек.
+
+После распознавания Glyph исправляет однозначные ошибки: латинские буквы внутри кириллического слова («Петренкo» → «Петренко», «вiдповiдь» → «відповідь») и буквы внутри чисел («2O26» → «2026»).
 
 Ограничения: CCITT- и JBIG2-сканы внутри PDF пока не читаются (нужен рендер PDFium), поворот страниц не определяется, одна колонка текста.
 
@@ -37,9 +43,9 @@ Cargo workspace, каждый модуль — отдельный крейт:
 
 | Крейт | Назначение |
 | --- | --- |
-| `glyph-core` | Модель документа, трейты `Tool` и `Progress` |
+| `glyph-core` | Модель документа, трейты `Tool` и `Progress`, отмена, проверка слов (`proof`) |
 | `glyph-pdf` | Общий PDF-слой: чтение текста, позже рендер (PDFium) и запись |
-| `glyph-ocr` | Трейт `OcrEngine`; реализация PP-OCR на ONNX Runtime — следующий шаг |
+| `glyph-ocr` | Трейт `OcrEngine` и PP-OCR на ONNX Runtime; рамки и уверенность для каждого слова |
 | `glyph-export` | Экспорт в DOCX (`docx-rs`) и TXT |
 | `glyph-convert` | Модуль «OCR и конвертер»: собирает всё вместе |
 | `glyph-cli` | Консольная утилита `glyph` |
@@ -57,4 +63,4 @@ cargo build --release -p glyph-cli
 
 ## Лицензия
 
-Apache-2.0.
+GPL-3.0, см. [LICENSE](LICENSE).

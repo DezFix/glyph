@@ -4,41 +4,27 @@
 mod layout;
 mod ppocr;
 
-use glyph_core::{Block, Error, Result};
+use glyph_core::{Block, Error, Rect, Result, Word};
 
+pub use glyph_core::Image;
 pub use layout::blocks_from_lines;
 pub use ppocr::{PpOcr, PpOcrConfig};
 
-/// Растровая страница: RGB, 8 бит на канал, строки подряд.
-#[derive(Clone)]
-pub struct Image {
-    pub width: u32,
-    pub height: u32,
-    pub rgb: Vec<u8>,
+pub fn image_from_dynamic(img: image::DynamicImage) -> Image {
+    let rgb = img.into_rgb8();
+    Image {
+        width: rgb.width(),
+        height: rgb.height(),
+        rgb: rgb.into_raw(),
+    }
 }
 
-impl Image {
-    pub fn from_dynamic(img: image::DynamicImage) -> Self {
-        let rgb = img.into_rgb8();
-        Self {
-            width: rgb.width(),
-            height: rgb.height(),
-            rgb: rgb.into_raw(),
-        }
-    }
-
-    pub fn load(path: &std::path::Path) -> Result<Self> {
-        let img = image::open(path).map_err(|e| Error::Read {
-            path: path.to_owned(),
-            msg: e.to_string(),
-        })?;
-        Ok(Self::from_dynamic(img))
-    }
-
-    fn px(&self, x: u32, y: u32) -> [u8; 3] {
-        let i = ((y * self.width + x) * 3) as usize;
-        [self.rgb[i], self.rgb[i + 1], self.rgb[i + 2]]
-    }
+pub fn load_image(path: &std::path::Path) -> Result<Image> {
+    let img = image::open(path).map_err(|e| Error::Read {
+        path: path.to_owned(),
+        msg: e.to_string(),
+    })?;
+    Ok(image_from_dynamic(img))
 }
 
 /// Распознанная строка: текст, уверенность и рамка в пикселях страницы.
@@ -50,6 +36,48 @@ pub struct Line {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+    /// Слова с рамками и своей уверенностью. Пусто, если движок
+    /// не знает положения слов: тогда рамки оцениваются по длине текста.
+    pub words: Vec<Word>,
+}
+
+impl Line {
+    pub fn rect(&self) -> Rect {
+        Rect {
+            x: self.x,
+            y: self.y,
+            w: self.w,
+            h: self.h,
+        }
+    }
+
+    /// Слова строки. Если движок не дал их, текст режется по пробелам,
+    /// а ширина строки делится пропорционально числу символов.
+    pub fn words(&self) -> Vec<Word> {
+        if !self.words.is_empty() {
+            return self.words.clone();
+        }
+        let total = self.text.chars().count().max(1) as f32;
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        for part in self.text.split(' ') {
+            let n = part.chars().count();
+            if n > 0 {
+                out.push(Word {
+                    text: part.to_owned(),
+                    confidence: self.confidence,
+                    bbox: Some(Rect {
+                        x: self.x + self.w * pos as f32 / total,
+                        y: self.y,
+                        w: self.w * n as f32 / total,
+                        h: self.h,
+                    }),
+                });
+            }
+            pos += n + 1;
+        }
+        out
+    }
 }
 
 pub trait OcrEngine: Send + Sync {
@@ -71,5 +99,28 @@ impl OcrEngine for NotInstalled {
     }
     fn lines(&self, _: &Image) -> Result<Vec<Line>> {
         Err(Error::Other("OCR-модели не установлены".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estimated_word_boxes() {
+        let l = Line {
+            text: "ab cd".into(),
+            confidence: 0.9,
+            x: 100.0,
+            y: 0.0,
+            w: 50.0,
+            h: 10.0,
+            words: vec![],
+        };
+        let w = l.words();
+        assert_eq!(w.len(), 2);
+        let (a, b) = (w[0].bbox.unwrap(), w[1].bbox.unwrap());
+        assert_eq!((a.x, a.w), (100.0, 20.0));
+        assert_eq!((b.x, b.w), (130.0, 20.0));
     }
 }

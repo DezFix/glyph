@@ -4,15 +4,66 @@
 //! сжатие, аннотации...) читают и пишут [`Document`], а экспортёры
 //! превращают его в файлы.
 
-use std::path::{Path, PathBuf};
+mod progress;
+pub mod proof;
 
-/// Прямоугольник в пунктах PDF (1/72 дюйма), начало в левом верхнем углу.
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+pub use progress::{CancelToken, ChannelProgress, Event};
+
+/// Прямоугольник в единицах страницы, начало в левом верхнем углу.
+/// Для PDF это пункты (1/72 дюйма), для картинки — пиксели.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Rect {
     pub x: f32,
     pub y: f32,
     pub w: f32,
     pub h: f32,
+}
+
+impl Rect {
+    /// Наименьший прямоугольник, содержащий оба.
+    pub fn union(self, o: Rect) -> Rect {
+        let x = self.x.min(o.x);
+        let y = self.y.min(o.y);
+        Rect {
+            x,
+            y,
+            w: (self.x + self.w).max(o.x + o.w) - x,
+            h: (self.y + self.h).max(o.y + o.h) - y,
+        }
+    }
+
+    pub fn scale(self, sx: f32, sy: f32) -> Rect {
+        Rect {
+            x: self.x * sx,
+            y: self.y * sy,
+            w: self.w * sx,
+            h: self.h * sy,
+        }
+    }
+}
+
+/// Растровая страница: RGB, 8 бит на канал, строки подряд.
+#[derive(Clone, PartialEq)]
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+}
+
+impl Image {
+    pub fn px(&self, x: u32, y: u32) -> [u8; 3] {
+        let i = ((y * self.width + x) * 3) as usize;
+        [self.rgb[i], self.rgb[i + 1], self.rgb[i + 2]]
+    }
+}
+
+impl std::fmt::Debug for Image {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Image({}×{})", self.width, self.height)
+    }
 }
 
 /// Откуда взялся текст блока.
@@ -30,6 +81,8 @@ pub enum Source {
 pub struct Word {
     pub text: String,
     pub confidence: f32,
+    /// Рамка слова на странице. Для слова, перенесённого через дефис,
+    /// это рамка первой части.
     pub bbox: Option<Rect>,
 }
 
@@ -90,12 +143,30 @@ pub struct Page {
     pub width: f32,
     pub height: f32,
     pub blocks: Vec<Block>,
+    /// Картинка страницы, если её распознавали. Нужна оболочке, чтобы
+    /// показать скан рядом с текстом и перераспознать отдельную зону.
+    pub image: Option<Arc<Image>>,
 }
 
 impl Page {
     /// Есть ли на странице текст (иначе это, скорее всего, скан).
     pub fn has_text(&self) -> bool {
         self.blocks.iter().any(|b| !b.words.is_empty())
+    }
+
+    /// Умножить все рамки на странице (блоки и слова) на коэффициенты.
+    /// OCR выдаёт пиксели картинки, а страница PDF меряется в пунктах.
+    pub fn scale_boxes(&mut self, sx: f32, sy: f32) {
+        for b in &mut self.blocks {
+            if let Some(r) = &mut b.bbox {
+                *r = r.scale(sx, sy);
+            }
+            for w in &mut b.words {
+                if let Some(r) = &mut w.bbox {
+                    *r = r.scale(sx, sy);
+                }
+            }
+        }
     }
 }
 
@@ -129,15 +200,32 @@ pub enum Error {
     Write { path: PathBuf, msg: String },
     #[error("неподдерживаемый формат: {0}")]
     Unsupported(String),
+    #[error("отменено")]
+    Cancelled,
     #[error("{0}")]
     Other(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Отчёт о ходе работы: модули вызывают его, оболочка показывает прогресс.
+/// Отчёт о ходе работы: модули вызывают его, оболочка показывает прогресс
+/// и может попросить остановиться.
 pub trait Progress: Send {
     fn step(&mut self, done: usize, total: usize, message: &str);
+
+    /// Пользователь нажал «Отмена». Модули проверяют это между шагами.
+    fn cancelled(&self) -> bool {
+        false
+    }
+
+    /// `Err(Cancelled)`, если работу пора прекратить.
+    fn check(&self) -> Result<()> {
+        if self.cancelled() {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// Пустой отчёт для тестов и CLI без вывода.
@@ -168,5 +256,25 @@ mod tests {
         let b = Block::paragraph("Договор  аренды\n№ 14", Source::TextLayer);
         assert_eq!(b.text(), "Договор аренды № 14");
         assert_eq!(b.unsure_words(0.9).count(), 0);
+    }
+
+    #[test]
+    fn rect_union_and_scale() {
+        let a = Rect {
+            x: 0.0,
+            y: 10.0,
+            w: 5.0,
+            h: 5.0,
+        };
+        let b = Rect {
+            x: 20.0,
+            y: 0.0,
+            w: 10.0,
+            h: 5.0,
+        };
+        let u = a.union(b);
+        assert_eq!((u.x, u.y, u.w, u.h), (0.0, 0.0, 30.0, 15.0));
+        let s = u.scale(0.5, 2.0);
+        assert_eq!((s.w, s.h), (15.0, 30.0));
     }
 }

@@ -9,7 +9,7 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use glyph_core::{Error, Result};
+use glyph_core::{Error, Rect, Result, Word};
 use ort::session::Session;
 use ort::value::Tensor;
 
@@ -150,11 +150,7 @@ impl PpOcr {
     }
 
     /// Распознать одну вырезанную строку.
-    fn read_line(
-        &self,
-        img: &Image,
-        (bx, by, bw, bh): (u32, u32, u32, u32),
-    ) -> Result<(String, f32)> {
+    fn read_line(&self, img: &Image, (bx, by, bw, bh): (u32, u32, u32, u32)) -> Result<Decoded> {
         const H: usize = 48;
         let w = ((bw as f32 * H as f32 / bh as f32).ceil() as usize).clamp(16, 3200);
         let plane = H * w;
@@ -188,15 +184,22 @@ impl OcrEngine for PpOcr {
     fn lines(&self, page: &Image) -> Result<Vec<Line>> {
         let mut lines = Vec::new();
         for b in self.detect(page)? {
-            let (text, confidence) = self.read_line(page, b)?;
-            if !text.trim().is_empty() {
-                lines.push(Line {
-                    text,
-                    confidence,
+            let d = self.read_line(page, b)?;
+            if !d.text.trim().is_empty() {
+                let rect = Rect {
                     x: b.0 as f32,
                     y: b.1 as f32,
                     w: b.2 as f32,
                     h: b.3 as f32,
+                };
+                lines.push(Line {
+                    words: d.words(rect),
+                    text: d.text,
+                    confidence: d.confidence,
+                    x: rect.x,
+                    y: rect.y,
+                    w: rect.w,
+                    h: rect.h,
                 });
             }
         }
@@ -204,15 +207,59 @@ impl OcrEngine for PpOcr {
     }
 }
 
+/// Результат CTC: текст и для каждого символа шаг модели и вероятность.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Decoded {
+    pub text: String,
+    pub confidence: f32,
+    /// (символ, шаг, вероятность). Шаг — позиция по ширине строки.
+    pub chars: Vec<(String, usize, f32)>,
+    pub steps: usize,
+}
+
+impl Decoded {
+    /// Разрезать строку на слова по пробелам. Рамка слова по горизонтали —
+    /// от шага первого символа до шага последнего: модель читает строку
+    /// слева направо, и шаги равномерно покрывают её ширину. Уверенность
+    /// слова — худший из его символов, чтобы одна сомнительная буква
+    /// попадала на проверку.
+    pub fn words(&self, line: Rect) -> Vec<Word> {
+        let step_w = line.w / self.steps.max(1) as f32;
+        let mut out = Vec::new();
+        let mut cur: Vec<&(String, usize, f32)> = Vec::new();
+        let flush = |cur: &mut Vec<&(String, usize, f32)>, out: &mut Vec<Word>| {
+            let (Some(first), Some(last)) = (cur.first(), cur.last()) else {
+                return;
+            };
+            let x0 = line.x + first.1 as f32 * step_w;
+            let x1 = line.x + (last.1 + 1) as f32 * step_w;
+            out.push(Word {
+                text: cur.iter().map(|c| c.0.as_str()).collect(),
+                confidence: cur.iter().map(|c| c.2).fold(1.0, f32::min),
+                bbox: Some(Rect {
+                    x: x0,
+                    y: line.y,
+                    w: x1 - x0,
+                    h: line.h,
+                }),
+            });
+            cur.clear();
+        };
+        for c in &self.chars {
+            if c.0.trim().is_empty() {
+                flush(&mut cur, &mut out);
+            } else {
+                cur.push(c);
+            }
+        }
+        flush(&mut cur, &mut out);
+        out
+    }
+}
+
 /// CTC: самый вероятный класс на каждом шаге, повторы и «пусто» (0) схлопываются.
-pub(crate) fn ctc_decode(
-    probs: &[f32],
-    steps: usize,
-    classes: usize,
-    dict: &[String],
-) -> (String, f32) {
-    let mut text = String::new();
-    let mut confs = Vec::new();
+pub(crate) fn ctc_decode(probs: &[f32], steps: usize, classes: usize, dict: &[String]) -> Decoded {
+    let mut chars = Vec::new();
     let mut prev = 0usize;
     for t in 0..steps {
         let row = &probs[t * classes..(t + 1) * classes];
@@ -222,18 +269,22 @@ pub(crate) fn ctc_decode(
             .fold((0, f32::MIN), |m, (i, &v)| if v > m.1 { (i, v) } else { m });
         if idx != 0 && idx != prev {
             if let Some(ch) = dict.get(idx - 1) {
-                text.push_str(ch);
-                confs.push(p);
+                chars.push((ch.clone(), t, p));
             }
         }
         prev = idx;
     }
-    let conf = if confs.is_empty() {
+    let confidence = if chars.is_empty() {
         0.0
     } else {
-        confs.iter().sum::<f32>() / confs.len() as f32
+        chars.iter().map(|c| c.2).sum::<f32>() / chars.len() as f32
     };
-    (text, conf)
+    Decoded {
+        text: chars.iter().map(|c| c.0.as_str()).collect(),
+        confidence,
+        chars,
+        steps,
+    }
 }
 
 /// Постобработка DBNet: порог → связные области → рамки с «расширением» (unclip).
@@ -308,7 +359,39 @@ mod tests {
         let p = [
             0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0,
         ];
-        assert_eq!(ctc_decode(&p, 5, 3, &dict).0, "aab");
+        assert_eq!(ctc_decode(&p, 5, 3, &dict).text, "aab");
+    }
+
+    #[test]
+    fn word_boxes_from_ctc_steps() {
+        // 10 шагов на строку шириной 100 px: «ab» на шагах 1–2, пробел на 4, «c» на 7.
+        let dict: Vec<String> = ["a", "b", "c", " "].iter().map(|s| s.to_string()).collect();
+        let classes = 5;
+        let mut p = vec![0f32; 10 * classes];
+        let mut set = |t: usize, cls: usize, v: f32| p[t * classes + cls] = v;
+        for t in 0..10 {
+            set(t, 0, 0.5);
+        }
+        set(1, 1, 0.9);
+        set(2, 2, 0.6);
+        set(4, 4, 0.9);
+        set(7, 3, 0.95);
+        let d = ctc_decode(&p, 10, classes, &dict);
+        assert_eq!(d.text, "ab c");
+        let line = Rect {
+            x: 200.0,
+            y: 50.0,
+            w: 100.0,
+            h: 20.0,
+        };
+        let w = d.words(line);
+        assert_eq!(w.len(), 2);
+        assert_eq!(w[0].text, "ab");
+        assert_eq!(w[0].confidence, 0.6);
+        let r = w[0].bbox.unwrap();
+        assert_eq!((r.x, r.w, r.y, r.h), (210.0, 20.0, 50.0, 20.0));
+        let r = w[1].bbox.unwrap();
+        assert_eq!((r.x, r.w), (270.0, 10.0));
     }
 
     #[test]

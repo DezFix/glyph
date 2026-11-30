@@ -55,18 +55,7 @@ pub fn blocks_from_lines(mut lines: Vec<Line>) -> Vec<Block> {
         .into_iter()
         .map(|ls| {
             let tall = ls.iter().all(|l| l.h > line_h * 1.4);
-            let mut text = String::new();
-            let mut words = Vec::new();
-            for l in &ls {
-                for w in l.text.split_whitespace() {
-                    words.push(Word {
-                        text: w.to_owned(),
-                        confidence: l.confidence,
-                        bbox: None,
-                    });
-                }
-                text.push_str(&l.text);
-            }
+            let words: Vec<Word> = ls.iter().flat_map(Line::words).collect();
             // Перенос со знаком дефиса: «стро-» + «ка» → «строка».
             let mut merged: Vec<Word> = Vec::new();
             for w in words {
@@ -113,7 +102,9 @@ fn merge_row(mut row: Vec<Line>) -> Line {
     let x1 = row.iter().map(|l| l.x + l.w).fold(0.0, f32::max);
     let y1 = row.iter().map(|l| l.y + l.h).fold(0.0, f32::max);
     let n = row.len() as f32;
+    let words = row.iter().flat_map(Line::words).collect();
     Line {
+        words,
         text: row
             .iter()
             .map(|l| l.text.trim())
@@ -139,6 +130,7 @@ mod tests {
             y,
             w,
             h: 20.0,
+            words: vec![],
         }
     }
 
@@ -153,5 +145,11 @@ mod tests {
         assert_eq!(b.len(), 2);
         assert_eq!(b[0].text(), "Первая строка абзаца.");
         assert_eq!(b[1].text(), "Новый абзац");
+        // Рамки слов на месте; у перенесённого слова — рамка первой части.
+        let w = &b[0].words;
+        assert!(w.iter().all(|w| w.bbox.is_some()));
+        assert_eq!(w[1].text, "строка");
+        assert_eq!(w[1].bbox.unwrap().x, 120.0);
+        assert_eq!(b[1].words[1].bbox.unwrap().y, 90.0);
     }
 }

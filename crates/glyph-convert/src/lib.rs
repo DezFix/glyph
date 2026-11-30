@@ -1,7 +1,12 @@
 //! Первый модуль пакета: PDF или изображение → DOCX/TXT.
 //! Страницы с текстовым слоем берутся как есть, сканы идут в OCR.
+//!
+//! Работа делится на два шага: [`Convert::recognize`] строит [`Document`]
+//! (оболочка показывает его и даёт править), [`glyph_export::export`]
+//! сохраняет его в файл. [`Convert::convert`] делает оба шага сразу.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use glyph_core::{Document, Error, Page, Progress, Result, Tool};
 use glyph_export::Format;
@@ -9,17 +14,21 @@ use glyph_ocr::{Image, OcrEngine};
 
 pub struct Convert {
     pub engine: Box<dyn OcrEngine>,
+    /// Сохранять в документе картинки распознанных страниц. Оболочке они
+    /// нужны для показа скана; CLI их не держит, чтобы не тратить память.
+    pub keep_images: bool,
+    /// Сразу исправлять однозначные ошибки OCR: смешанные алфавиты
+    /// («Петренкo» → «Петренко») и буквы в числах («2O26» → «2026»).
+    pub autofix: bool,
 }
 
 impl Default for Convert {
     fn default() -> Self {
-        Self {
-            engine: Box::new(glyph_ocr::NotInstalled),
-        }
+        Self::new(Box::new(glyph_ocr::NotInstalled))
     }
 }
 
-/// Итог конвертации.
+/// Итог распознавания.
 #[derive(Debug, Default, PartialEq)]
 pub struct Report {
     pub pages: usize,
@@ -28,24 +37,46 @@ pub struct Report {
     /// Страницы без текста, которые не удалось распознать
     /// (нет OCR-моделей или формат картинки пока не поддерживается).
     pub skipped_pages: Vec<usize>,
+    /// Слова, исправленные автоматически (см. [`Convert::autofix`]).
+    pub fixed_words: usize,
 }
 
 const IMAGE_EXT: &[&str] = &["png", "jpg", "jpeg", "tif", "tiff"];
 
 impl Convert {
+    pub fn new(engine: Box<dyn OcrEngine>) -> Self {
+        Self {
+            engine,
+            keep_images: false,
+            autofix: true,
+        }
+    }
+
     fn has_ocr(&self) -> bool {
         self.engine.name() != "none"
     }
 
-    pub fn convert(
+    /// Распознать скан страницы. Рамки переводятся из пикселей картинки
+    /// в единицы страницы (пункты PDF или пиксели для картинки).
+    fn ocr_page(&self, page: &mut Page, img: Image) -> Result<()> {
+        page.blocks = self.engine.recognize(&img)?;
+        page.scale_boxes(
+            page.width / img.width as f32,
+            page.height / img.height as f32,
+        );
+        if self.keep_images {
+            page.image = Some(Arc::new(img));
+        }
+        Ok(())
+    }
+
+    /// Прочитать файл и распознать страницы без текста. Между страницами
+    /// проверяется отмена: тогда возвращается [`Error::Cancelled`].
+    pub fn recognize(
         &self,
         input: &Path,
-        output: &Path,
         progress: &mut dyn Progress,
-    ) -> Result<Report> {
-        let format = Format::from_path(output).ok_or_else(|| {
-            Error::Unsupported(format!("{} (нужен .docx или .txt)", output.display()))
-        })?;
+    ) -> Result<(Document, Report)> {
         let ext = input
             .extension()
             .and_then(|e| e.to_str())
@@ -53,24 +84,27 @@ impl Convert {
             .to_ascii_lowercase();
         let mut report = Report::default();
 
-        let doc = if IMAGE_EXT.contains(&ext.as_str()) {
+        let mut doc = if IMAGE_EXT.contains(&ext.as_str()) {
             if !self.has_ocr() {
                 return Err(Error::Other(
                     "для картинок нужны OCR-модели (--models)".into(),
                 ));
             }
-            let img = Image::load(input)?;
+            let img = glyph_ocr::load_image(input)?;
+            progress.check()?;
             progress.step(0, 1, "распознавание");
-            let blocks = self.engine.recognize(&img)?;
+            let mut page = Page {
+                number: 1,
+                width: img.width as f32,
+                height: img.height as f32,
+                ..Page::default()
+            };
+            self.ocr_page(&mut page, img)?;
             report.ocr_pages.push(1);
+            progress.step(1, 1, "готово");
             Document {
                 source: Some(input.to_owned()),
-                pages: vec![Page {
-                    number: 1,
-                    width: img.width as f32,
-                    height: img.height as f32,
-                    blocks,
-                }],
+                pages: vec![page],
             }
         } else if ext == "pdf" {
             let mut doc = glyph_pdf::read(input, progress)?;
@@ -83,10 +117,11 @@ impl Convert {
                     report.skipped_pages.push(page.number);
                     continue;
                 }
+                progress.check()?;
                 progress.step(i, total, &format!("распознавание стр. {}", page.number));
                 match glyph_pdf::page_scan(input, page.number)? {
                     Some(img) => {
-                        page.blocks = self.engine.recognize(&Image::from_dynamic(img))?;
+                        self.ocr_page(page, glyph_ocr::image_from_dynamic(img))?;
                         report.ocr_pages.push(page.number);
                     }
                     None => report.skipped_pages.push(page.number),
@@ -101,7 +136,24 @@ impl Convert {
             )));
         };
 
+        if self.autofix {
+            report.fixed_words = glyph_core::proof::autofix(&mut doc);
+        }
         report.pages = doc.pages.len();
+        Ok((doc, report))
+    }
+
+    /// Распознать и сразу сохранить в `output` (.docx или .txt).
+    pub fn convert(
+        &self,
+        input: &Path,
+        output: &Path,
+        progress: &mut dyn Progress,
+    ) -> Result<Report> {
+        let format = Format::from_path(output).ok_or_else(|| {
+            Error::Unsupported(format!("{} (нужен .docx или .txt)", output.display()))
+        })?;
+        let (doc, report) = self.recognize(input, progress)?;
         glyph_export::export(&doc, output, format)?;
         Ok(report)
     }
