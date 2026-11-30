@@ -1,6 +1,6 @@
 use std::io::Read;
 
-use glyph_convert::{Convert, Report};
+use glyph_convert::Convert;
 use glyph_core::{Error, Progress, Silent};
 use glyph_ocr::{Image, Line, OcrEngine};
 use lopdf::content::{Content, Operation};
@@ -59,15 +59,18 @@ fn text_pdf_becomes_docx_and_txt() {
     let report = conv
         .convert(&pdf, &dir.join("out.docx"), &mut Silent)
         .unwrap();
-    assert_eq!(
-        report,
-        Report {
-            pages: 2,
-            ocr_pages: vec![],
-            skipped_pages: vec![2],
-            fixed_words: 0,
-        }
-    );
+    // Пустая вторая страница распознаётся, если есть PDFium (рендер),
+    // иначе пропускается; текста на ней нет в любом случае.
+    assert_eq!(report.pages, 2);
+    assert_eq!(report.fixed_words, 0);
+    let mut second: Vec<usize> = report
+        .ocr_pages
+        .iter()
+        .chain(&report.skipped_pages)
+        .copied()
+        .collect();
+    second.sort_unstable();
+    assert_eq!(second, vec![2], "{report:?}");
 
     // В document.xml должен оказаться наш текст.
     let f = std::fs::File::open(dir.join("out.docx")).unwrap();

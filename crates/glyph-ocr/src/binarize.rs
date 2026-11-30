@@ -138,7 +138,7 @@ pub fn stretch(g: &Gray) -> Gray {
         255
     };
     let (lo, hi) = (at(0.002), at(0.9));
-    if hi <= lo + 10 {
+    if hi as i32 <= lo as i32 + 10 {
         return g.clone();
     }
     let scale = 255.0 / (hi - lo) as f32;
@@ -178,6 +178,13 @@ pub fn noise_level(g: &Gray) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stretch_keeps_blank_page() {
+        // Белая страница: самый тёмный тон 255 (раньше переполнение u8).
+        let g = Gray::white(40, 30);
+        assert_eq!(stretch(&g).px, g.px);
+    }
 
     fn page(bg: impl Fn(u32, u32) -> u8) -> Gray {
         // Фон и «штрих» 6×6 в каждом углу сетки. Штрихи букв всегда

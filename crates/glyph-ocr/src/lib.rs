@@ -6,6 +6,7 @@
 pub mod binarize;
 pub mod classify;
 pub mod components;
+pub mod dict;
 mod engine;
 mod layout;
 pub mod prep;

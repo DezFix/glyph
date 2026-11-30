@@ -9,6 +9,7 @@ license = "GPL-3.0-only"
 repository = "https://github.com/DezFix/glyph"
 
 [workspace.dependencies]
+spellbook = "0.4"
 glyph-core = { path = "crates/glyph-core" }
 glyph-pdf = { path = "crates/glyph-pdf" }
 glyph-ocr = { path = "crates/glyph-ocr" }

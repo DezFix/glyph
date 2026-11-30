@@ -449,7 +449,7 @@ mod tests {
         for r in rows {
             assert!(r.error.is_none(), "{r:?}");
             assert!(
-                r.cer < 0.01,
+                r.cer < 0.005,
                 "{} / {}: CER {:.3}",
                 r.condition,
                 r.lang,

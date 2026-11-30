@@ -3,6 +3,7 @@
 use glyph_core::{Rect, Result, Word};
 
 use crate::classify::{Choice, Features, Templates};
+use crate::dict::{Lang, Lexicon};
 use crate::segment::{segment, Bbox, Params};
 use crate::{Image, Line, OcrEngine};
 
@@ -135,7 +136,11 @@ fn fits(c: char, pos: usize, first: usize, last: usize, h: Hyp) -> Option<f32> {
 /// регистр, число), в каждой у буквы берётся лучший подходящий вариант;
 /// побеждает гипотеза с наименьшей суммой. Так «wIll» читается как
 /// «will», «2О26» — как «2026», «рaбота» — как «работа».
-fn decode_word(w: &WordGuess, line_script: Option<Script>) -> (String, f32) {
+fn decode_word(
+    w: &WordGuess,
+    line_script: Option<Script>,
+    speller: Option<&Speller>,
+) -> (String, f32) {
     let first = w
         .glyphs
         .iter()
@@ -157,47 +162,247 @@ fn decode_word(w: &WordGuess, line_script: Option<Script>) -> (String, f32) {
             hyps.push(Hyp::Letters(sc, case));
         }
     }
-    let mut best: Option<(f32, Vec<Choice>)> = None;
-    for h in hyps {
-        let mut cost = match (h, line_script) {
-            (Hyp::Letters(sc, _), Some(ls)) if sc != ls => OTHER_SCRIPT,
-            _ => 0.0,
-        };
-        if letters > 1 {
-            cost += match h {
-                Hyp::Letters(_, Case::Title) => TITLE_PRIOR,
-                Hyp::Letters(_, Case::Upper) => UPPER_PRIOR,
+
+    // Для каждой гипотезы — подходящие варианты каждой буквы с ценой,
+    // от лучшего, и лучшее прочтение без словаря.
+    let plans: Vec<Plan> = hyps
+        .into_iter()
+        .map(|h| {
+            let mut prior = match (h, line_script) {
+                (Hyp::Letters(sc, _), Some(ls)) if sc != ls => OTHER_SCRIPT,
                 _ => 0.0,
             };
-        }
-        let mut picks = Vec::with_capacity(w.glyphs.len());
-        for (pos, g) in w.glyphs.iter().enumerate() {
-            let fit = g
-                .choices
+            if letters > 1 {
+                prior += match h {
+                    Hyp::Letters(_, Case::Title) => TITLE_PRIOR,
+                    Hyp::Letters(_, Case::Upper) => UPPER_PRIOR,
+                    _ => 0.0,
+                };
+            }
+            let options: Vec<Vec<(f32, Choice)>> = w
+                .glyphs
                 .iter()
-                .filter_map(|c| fits(c.ch, pos, first, last, h).map(|extra| (c.dist + extra, *c)))
-                .min_by(|a, b| a.0.total_cmp(&b.0));
-            match fit {
-                Some((d, c)) => {
-                    cost += d;
-                    picks.push(c);
+                .enumerate()
+                .map(|(pos, g)| {
+                    // Цифра в начале слова вплотную перед буквой («3айцева»)
+                    // почти всегда не цифра.
+                    let leads = matches!(h, Hyp::Letters(..))
+                        && pos == first
+                        && w.glyphs
+                            .get(pos + 1)
+                            .is_some_and(|n| n.choices[0].ch.is_alphabetic());
+                    let mut o: Vec<(f32, Choice)> = g
+                        .choices
+                        .iter()
+                        .filter_map(|c| {
+                            fits(c.ch, pos, first, last, h).map(|extra| {
+                                let lead = if leads && c.ch.is_ascii_digit() {
+                                    DIGIT_LEADS
+                                } else {
+                                    0.0
+                                };
+                                (c.dist + extra + lead, *c)
+                            })
+                        })
+                        .collect();
+                    o.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    if o.is_empty() {
+                        o.push((g.choices[0].dist + NO_FIT, g.choices[0]));
+                    }
+                    o
+                })
+                .collect();
+            let cost = prior + options.iter().map(|o| o[0].0).sum::<f32>();
+            Plan {
+                hyp: h,
+                prior,
+                options,
+                cost,
+            }
+        })
+        .collect();
+    let plain = plans
+        .iter()
+        .min_by(|a, b| a.cost.total_cmp(&b.cost))
+        .expect("гипотезы есть");
+    let mut best: (f32, Vec<Choice>) = (plain.cost, plain.options.iter().map(|o| o[0].1).collect());
+
+    // Словарь: если лучшее прочтение не слово, среди близких вариантов в
+    // гипотезах, не намного хуже лучшей, ищется словарное.
+    // Числа тоже «слова»: «30» против «ЗО».
+    if let Some(sp) = speller {
+        let text: String = best.1.iter().map(|c| c.ch).collect();
+        if sp.is_word(&text, first, last) {
+            best.0 -= DICT_BONUS;
+        } else {
+            for p in plans.iter().filter(|p| p.cost <= plain.cost + DICT_BONUS) {
+                // Одиночные буквы есть в словарях почти все («r», «в»):
+                // для них словарь решает только внутри письменности строки.
+                if let (Hyp::Letters(sc, _), Some(ls)) = (p.hyp, line_script) {
+                    if letters == 1 && sc != ls {
+                        continue;
+                    }
                 }
-                None => {
-                    cost += g.choices[0].dist + NO_FIT;
-                    picks.push(g.choices[0]);
+                if let Some((cost, picks)) = sp.search(p, first, last) {
+                    let cost = cost + p.prior - DICT_BONUS;
+                    if cost < best.0 {
+                        best = (cost, picks);
+                    }
+                }
+            }
+            if best.0 > plain.cost - DICT_BONUS {
+                // Словарного прочтения по буквам нет — может быть, буква
+                // распалась или слиплась («суммь!» → «суммы»).
+                if let Some(fixed) = sp.repair(&text) {
+                    let picks: Vec<Choice> = fixed
+                        .chars()
+                        .map(|ch| Choice {
+                            ch,
+                            dist: DIST_ZERO_CONF / 2.0,
+                            face: best.1[0].face,
+                        })
+                        .collect();
+                    best = (plain.cost - DICT_BONUS, picks);
                 }
             }
         }
-        if best.as_ref().is_none_or(|b| cost < b.0) {
-            best = Some((cost, picks));
-        }
     }
-    let picks = best.map(|b| b.1).unwrap_or_default();
+
+    let picks = best.1;
     let worst = picks.iter().map(|c| c.dist).fold(0f32, f32::max);
     (
         picks.iter().map(|c| c.ch).collect(),
         (1.0 - worst / DIST_ZERO_CONF).clamp(0.0, 1.0),
     )
+}
+
+/// Гипотеза о слове с вариантами каждой буквы (цена, вариант) от лучшего.
+struct Plan {
+    hyp: Hyp,
+    prior: f32,
+    options: Vec<Vec<(f32, Choice)>>,
+    cost: f32,
+}
+
+/// Скидка словарному слову: столько суммарного расстояния можно
+/// уступить, чтобы прочтение стало словарным («3елений» → «Зелений»).
+const DICT_BONUS: f32 = 0.05;
+/// Доплата за цифру в начале слова перед буквой.
+const DIGIT_LEADS: f32 = 0.05;
+/// Частые ошибки разрезания: что прочитано → что могло быть.
+const REPAIRS: &[(&str, &str)] = &[
+    ("ь!", "ы"),
+    ("ьI", "ы"),
+    ("ьl", "ы"),
+    ("ьі", "ы"),
+    ("ь|", "ы"),
+    ("Ь!", "Ы"),
+    ("ЬI", "Ы"),
+    ("ЬІ", "Ы"),
+    ("н1", "ш"),
+    ("нI", "ш"),
+    ("гг", "т"),
+    ("rn", "m"),
+    ("cl", "d"),
+    ("h", "li"),
+    ("m", "rn"),
+];
+/// Вариант буквы для перебора не дальше этого от её лучшего варианта.
+const ALT_DELTA: f32 = 0.06;
+/// Вариантов буквы в переборе и ширина луча.
+const ALT_PER_GLYPH: usize = 4;
+const BEAM: usize = 48;
+
+/// Число: цифры и знаки внутри чисел («0,1», «14/26», «+44»).
+fn is_number(s: &str) -> bool {
+    s.chars().any(|c| c.is_ascii_digit())
+        && s.chars()
+            .all(|c| c.is_ascii_digit() || ".,:/%+".contains(c))
+}
+
+/// Проверка слов по словарям языков страницы.
+struct Speller {
+    lex: &'static Lexicon,
+    langs: Vec<Lang>,
+}
+
+impl Speller {
+    /// Слово ли `text`: знаки по краям (до `first` и после `last`) не в
+    /// счёт, части через дефис проверяются по отдельности, числа — слова.
+    fn is_word(&self, text: &str, first: usize, last: usize) -> bool {
+        let core: String = text.chars().skip(first).take(last + 1 - first).collect();
+        let cyr = core.chars().any(|c| script(c) == Some(Script::Cyrillic));
+        core.split(['-', '–']).all(|part| {
+            !part.is_empty()
+                && (is_number(part)
+                    || self
+                        .langs
+                        .iter()
+                        .any(|&l| l.cyrillic() == cyr && self.lex.check(l, part)))
+        })
+    }
+
+    /// Слово целиком: края — первая и последняя буква или цифра.
+    fn is_word_text(&self, text: &str) -> bool {
+        let cs: Vec<char> = text.chars().collect();
+        let Some(first) = cs.iter().position(|c| c.is_alphanumeric()) else {
+            return false;
+        };
+        let last = cs
+            .iter()
+            .rposition(|c| c.is_alphanumeric())
+            .unwrap_or(first);
+        self.is_word(text, first, last)
+    }
+
+    /// Починить частую ошибку разрезания так, чтобы вышло слово: одна
+    /// замена или все замены одного вида.
+    fn repair(&self, text: &str) -> Option<String> {
+        for (from, to) in REPAIRS {
+            let all = text.replace(from, to);
+            if all == text {
+                continue;
+            }
+            if self.is_word_text(&all) {
+                return Some(all);
+            }
+            for (at, _) in text.match_indices(from) {
+                let one = format!("{}{to}{}", &text[..at], &text[at + from.len()..]);
+                if self.is_word_text(&one) {
+                    return Some(one);
+                }
+            }
+        }
+        None
+    }
+
+    /// Самое дешёвое словарное прочтение в гипотезе: перебор лучом по
+    /// близким вариантам букв.
+    fn search(&self, p: &Plan, first: usize, last: usize) -> Option<(f32, Vec<Choice>)> {
+        let mut beam: Vec<(f32, Vec<Choice>)> = vec![(0.0, Vec::new())];
+        for o in &p.options {
+            let top = o[0].0;
+            let mut next = Vec::with_capacity(beam.len() * ALT_PER_GLYPH);
+            for (cost, picks) in &beam {
+                for &(d, c) in o
+                    .iter()
+                    .take(ALT_PER_GLYPH)
+                    .filter(|x| x.0 <= top + ALT_DELTA)
+                {
+                    let mut v = picks.clone();
+                    v.push(c);
+                    next.push((cost + d, v));
+                }
+            }
+            next.sort_by(|a, b| a.0.total_cmp(&b.0));
+            next.truncate(BEAM);
+            beam = next;
+        }
+        beam.into_iter().find(|(_, picks)| {
+            let text: String = picks.iter().map(|c| c.ch).collect();
+            self.is_word(&text, first, last)
+        })
+    }
 }
 
 /// Буква дальше этого от эталона — подозрительная: для неё пробуются
@@ -353,6 +558,38 @@ fn read_word(
     out
 }
 
+/// Языки страницы: английский всегда, из русского и украинского — тот,
+/// чьих слов среди прочтений без словаря заметно больше (иначе оба).
+/// «З» есть в украинском, но не в русском: в русском тексте «3 марта»
+/// не станет «З марта».
+fn page_langs(
+    lex: &'static Lexicon,
+    lines: &[(Bbox, Vec<WordGuess>)],
+    page_script: Option<Script>,
+) -> Vec<Lang> {
+    let (mut ru, mut uk) = (0usize, 0usize);
+    for w in lines.iter().flat_map(|(_, ws)| ws) {
+        let (text, _) = decode_word(w, page_script, None);
+        let core: String = text.chars().filter(|c| c.is_alphabetic()).collect();
+        let cyr = core.chars().next().and_then(script) == Some(Script::Cyrillic);
+        if !cyr || core.chars().count() < 3 {
+            continue;
+        }
+        ru += usize::from(lex.check(Lang::Ru, &core));
+        uk += usize::from(lex.check(Lang::Uk, &core));
+    }
+    let mut langs = vec![Lang::En];
+    if ru * 2 >= uk * 3 {
+        langs.push(Lang::Ru);
+    } else if uk * 2 >= ru * 3 {
+        langs.push(Lang::Uk);
+    } else {
+        langs.extend([Lang::Ru, Lang::Uk]);
+    }
+    langs.retain(|l| lex.langs().any(|x| x == *l));
+    langs
+}
+
 /// Наибольший промежуток внутри числа, доли x-высоты.
 const NUMBER_GAP: f32 = 0.5;
 
@@ -432,6 +669,11 @@ impl OcrEngine for TemplateEngine {
         let page_script =
             majority(&mut lines.iter().flat_map(|(_, ws)| ws.iter().map(word_script)));
 
+        let speller = Lexicon::get().map(|lex| Speller {
+            lex,
+            langs: page_langs(lex, &lines, page_script),
+        });
+
         Ok(lines
             .into_iter()
             .filter(|(_, ws)| !ws.is_empty())
@@ -440,7 +682,7 @@ impl OcrEngine for TemplateEngine {
                 let mut words: Vec<Word> = Vec::new();
                 let mut prev: Option<&WordGuess> = None;
                 for w in &ws {
-                    let (text, confidence) = decode_word(w, line_script);
+                    let (text, confidence) = decode_word(w, line_script, speller.as_ref());
                     // Число, разорванное узким промежутком: «0,1», «2019»
                     // (у «1» широкие поля, промежуток похож на пробел).
                     if let (Some(p), Some(last)) = (prev, words.last_mut()) {
@@ -479,5 +721,38 @@ impl OcrEngine for TemplateEngine {
                 }
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn speller(langs: &[Lang]) -> Speller {
+        Speller {
+            lex: Lexicon::get().expect("словари в assets/dict"),
+            langs: langs.to_vec(),
+        }
+    }
+
+    #[test]
+    fn words_numbers_and_edges() {
+        let sp = speller(&[Lang::En, Lang::Ru]);
+        assert!(sp.is_word_text("«договор»,"));
+        assert!(sp.is_word_text("24-month"));
+        assert!(sp.is_word_text("0,1"));
+        assert!(sp.is_word_text("14/26"));
+        assert!(!sp.is_word_text("3айцева"));
+        assert!(!sp.is_word_text("З"), "в русском нет слова «з»");
+        assert!(speller(&[Lang::Uk]).is_word_text("З"));
+    }
+
+    #[test]
+    fn repairs_split_and_merged_letters() {
+        let sp = speller(&[Lang::En, Lang::Ru]);
+        assert_eq!(sp.repair("суммь!").as_deref(), Some("суммы"));
+        assert_eq!(sp.repair("Спорь!").as_deref(), Some("Споры"));
+        assert_eq!(sp.repair("дальнейн1ем").as_deref(), Some("дальнейшем"));
+        assert_eq!(sp.repair("qzxw"), None, "чинить нечего");
     }
 }

@@ -9,4 +9,5 @@ license.workspace = true
 glyph-core.workspace = true
 glyph-fonts.workspace = true
 fontdue.workspace = true
+spellbook.workspace = true
 image.workspace = true
