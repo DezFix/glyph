@@ -279,6 +279,30 @@ fn max_filter(src: &Gray, r: i64) -> Gray {
     pass(&pass(src, true), false)
 }
 
+/// Насколько пропорции снимка могут отличаться от бумаги, чтобы их
+/// подтянуть к ней.
+const PAPER_SNAP: f32 = 0.06;
+
+/// Поправка высоты выпрямленного листа: перспектива искажает пропорции,
+/// и если они близки к стандартной бумаге (A4/A5 — √2, Letter, Legal),
+/// верны пропорции бумаги. Картинку для распознавания это не трогает
+/// (растяжка мешает узнавать буквы) — поправка применяется к рамкам и
+/// размерам на выходе. 1 — поправки нет.
+pub fn paper_stretch(width: f32, height: f32) -> f32 {
+    let (short, long) = (width.min(height), width.max(height));
+    [std::f32::consts::SQRT_2, 11.0 / 8.5, 14.0 / 8.5]
+        .into_iter()
+        .find(|r| ((long / short) / r - 1.0).abs() < PAPER_SNAP)
+        .map_or(1.0, |r| {
+            let want = if height >= width {
+                width * r
+            } else {
+                width / r
+            };
+            want / height
+        })
+}
+
 /// Выпрямить лист: четырёхугольник становится прямоугольником со
 /// сторонами, равными длинным сторонам четырёхугольника.
 pub fn rectify(g: &Gray, q: &Quad) -> Option<Gray> {
@@ -308,6 +332,15 @@ mod tests {
             let (u, v) = apply(&h, from[k].0 as f64, from[k].1 as f64);
             assert!((u - to[k].0 as f64).abs() < 1e-6 && (v - to[k].1 as f64).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn paper_stretch_restores_a4() {
+        // Снимок сплющил A4 по высоте на 4 %: поправка возвращает √2.
+        let f = paper_stretch(1000.0, 1000.0 * std::f32::consts::SQRT_2 * 0.96);
+        assert!((f - 1.0 / 0.96).abs() < 1e-4, "{f}");
+        // Не похоже на бумагу — без поправки.
+        assert_eq!(paper_stretch(1000.0, 1000.0), 1.0);
     }
 
     #[test]

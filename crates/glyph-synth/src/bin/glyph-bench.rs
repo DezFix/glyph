@@ -25,6 +25,9 @@ struct Args {
     /// Замерить разрезание на строки, слова и буквы
     #[arg(long)]
     seg: bool,
+    /// Замерить вёрстку: шрифт, кегль, поля, шаг строк
+    #[arg(long)]
+    layout: bool,
     /// Порог границы слова (доля x-высоты) для --seg
     #[arg(long)]
     word_gap: Option<f32>,
@@ -39,6 +42,10 @@ fn main() -> anyhow::Result<()> {
     let langs: Vec<&str> = args.lang.iter().map(String::as_str).collect();
     if args.prep {
         return prep(&conds, &langs, args.save.as_deref());
+    }
+    if args.layout {
+        layout(&conds, &langs);
+        return Ok(());
     }
     if args.seg {
         let mut p = glyph_ocr::segment::Params::default();
@@ -79,6 +86,32 @@ fn main() -> anyhow::Result<()> {
         rows.iter().map(|r| r.wer).sum::<f64>() / n * 100.0
     );
     Ok(())
+}
+
+fn layout(conds: &[bench::Condition], langs: &[&str]) {
+    let rows = bench::run_layout(conds, langs);
+    println!(
+        "{:<30} {:>4} {:>6} {:>11} {:>11} {:>11} {:>11} {:>6} {:>9}",
+        "условие", "язык", "шрифт", "кегль пт", "поле мм", "база мм", "шаг пт", "влево", "переносы"
+    );
+    for r in &rows {
+        println!(
+            "{:<30} {:>4} {:>5.0}% {:>5.1}/{:<5.1} {:>5.1}/{:<5.1} {:>5.1}/{:<5.1} {:>5.1}/{:<5.1} {:>5.0}% {:>8.0}%",
+            r.condition,
+            r.lang,
+            r.font_ok * 100.0,
+            r.size_true,
+            r.size_found,
+            r.left_true,
+            r.left_found,
+            r.base_true,
+            r.base_found,
+            r.pitch_true,
+            r.pitch_found,
+            r.left_aligned * 100.0,
+            r.breaks_ok * 100.0
+        );
+    }
 }
 
 fn prep(

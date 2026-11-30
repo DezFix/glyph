@@ -41,6 +41,23 @@ pub struct Report {
     pub fixed_words: usize,
 }
 
+/// Разрешение скана по пропорциям листа: если они как у A4, Letter,
+/// Legal или A5 (в любой ориентации), лист считается этим форматом;
+/// иначе — 300 dpi. Нужно, чтобы кегль и поля в Word были в пунктах.
+pub fn paper_dpi(width_px: f32, height_px: f32) -> f32 {
+    const PAPER_IN: [(f32, f32); 4] = [
+        (8.27, 11.69), // A4
+        (8.5, 11.0),   // Letter
+        (8.5, 14.0),   // Legal
+        (5.83, 8.27),  // A5
+    ];
+    let (short, long) = (width_px.min(height_px), width_px.max(height_px));
+    PAPER_IN
+        .iter()
+        .find(|(w, h)| ((long / short) / (h / w) - 1.0).abs() < 0.015)
+        .map_or(300.0, |(w, _)| short / w)
+}
+
 const IMAGE_EXT: &[&str] = &["png", "jpg", "jpeg", "tif", "tiff"];
 
 impl Convert {
@@ -56,14 +73,21 @@ impl Convert {
         self.engine.name() != "none"
     }
 
-    /// Распознать скан страницы. Рамки переводятся из пикселей картинки
-    /// в единицы страницы (пункты PDF или пиксели для картинки).
-    fn ocr_page(&self, page: &mut Page, img: Image) -> Result<()> {
-        page.blocks = self.engine.recognize(&img)?;
-        page.scale_boxes(
-            page.width / img.width as f32,
-            page.height / img.height as f32,
-        );
+    /// Распознать скан страницы. Рамки переводятся из пикселей листа в
+    /// единицы страницы: пункты PDF, а для картинки — пиксели выпрямленного
+    /// листа (у снимка он меньше всей картинки).
+    fn ocr_page(&self, page: &mut Page, img: Image, is_image: bool) -> Result<()> {
+        let ocr = self.engine.recognize_page(&img)?;
+        page.blocks = ocr.blocks;
+        if is_image {
+            page.width = ocr.width;
+            page.height = ocr.height;
+            page.pt_per_unit = Some(72.0 / paper_dpi(ocr.width, ocr.height));
+        } else {
+            page.scale_boxes(page.width / ocr.width, page.height / ocr.height);
+        }
+        // Кегль — под переносы оригинала (для Word 1:1).
+        glyph_export::fit_page(page);
         if self.keep_images {
             page.image = Some(Arc::new(img));
         }
@@ -99,7 +123,7 @@ impl Convert {
                 height: img.height as f32,
                 ..Page::default()
             };
-            self.ocr_page(&mut page, img)?;
+            self.ocr_page(&mut page, img, true)?;
             report.ocr_pages.push(1);
             progress.step(1, 1, "готово");
             Document {
@@ -127,7 +151,7 @@ impl Convert {
                 };
                 match scan {
                     Some(img) => {
-                        self.ocr_page(page, glyph_ocr::image_from_dynamic(img))?;
+                        self.ocr_page(page, glyph_ocr::image_from_dynamic(img), false)?;
                         report.ocr_pages.push(page.number);
                     }
                     None => report.skipped_pages.push(page.number),

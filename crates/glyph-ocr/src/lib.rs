@@ -38,8 +38,21 @@ pub fn load_image(path: &std::path::Path) -> Result<Image> {
     Ok(image_from_dynamic(img))
 }
 
+/// Как напечатана строка: по этому подбираются шрифт и кегль в Word.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct LineStyle {
+    /// Высота строчных букв, пиксели (0 — неизвестно).
+    pub x_height: f32,
+    /// Базовая линия, y в пикселях.
+    pub baseline: f32,
+    /// Начертание, на эталоны которого больше всего похожи буквы.
+    pub face: Option<glyph_fonts::Face>,
+    /// Кегль (em) в пикселях по высотам узнанных букв (0 — неизвестно).
+    pub size: f32,
+}
+
 /// Распознанная строка: текст, уверенность и рамка в пикселях страницы.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Line {
     pub text: String,
     pub confidence: f32,
@@ -50,6 +63,16 @@ pub struct Line {
     /// Слова с рамками и своей уверенностью. Пусто, если движок
     /// не знает положения слов: тогда рамки оцениваются по длине текста.
     pub words: Vec<Word>,
+    pub style: LineStyle,
+}
+
+/// Распознанная страница: блоки и размер листа в тех же пикселях, что
+/// рамки (у снимка это выпрямленный лист, а не вся картинка).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OcrPage {
+    pub blocks: Vec<Block>,
+    pub width: f32,
+    pub height: f32,
 }
 
 impl Line {
@@ -93,11 +116,28 @@ impl Line {
 
 pub trait OcrEngine: Send + Sync {
     fn name(&self) -> &'static str;
-    /// Распознать строки страницы (без разбора на абзацы).
-    fn lines(&self, page: &Image) -> Result<Vec<Line>>;
+    /// Распознать строки страницы (без разбора на абзацы). Движок
+    /// реализует это или [`OcrEngine::read`] (одно через другое).
+    fn lines(&self, page: &Image) -> Result<Vec<Line>> {
+        Ok(self.read(page)?.0)
+    }
+    /// Строки и размер листа в пикселях их рамок. По умолчанию лист —
+    /// вся картинка.
+    fn read(&self, page: &Image) -> Result<(Vec<Line>, (f32, f32))> {
+        Ok((self.lines(page)?, (page.width as f32, page.height as f32)))
+    }
     /// Распознать страницу и собрать строки в абзацы.
     fn recognize(&self, page: &Image) -> Result<Vec<Block>> {
-        Ok(blocks_from_lines(self.lines(page)?))
+        Ok(self.recognize_page(page)?.blocks)
+    }
+    /// То же с размером листа.
+    fn recognize_page(&self, page: &Image) -> Result<OcrPage> {
+        let (lines, (width, height)) = self.read(page)?;
+        Ok(OcrPage {
+            blocks: blocks_from_lines(lines),
+            width,
+            height,
+        })
     }
 }
 
@@ -131,7 +171,7 @@ mod tests {
             y: 0.0,
             w: 50.0,
             h: 10.0,
-            words: vec![],
+            ..Default::default()
         };
         let w = l.words();
         assert_eq!(w.len(), 2);

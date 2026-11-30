@@ -110,7 +110,7 @@ impl OcrEngine for Fake {
             y: 200.0,
             w: 400.0,
             h: 40.0,
-            words: vec![],
+            ..Default::default()
         }])
     }
 }

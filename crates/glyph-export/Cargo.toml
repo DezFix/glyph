@@ -7,4 +7,5 @@ license.workspace = true
 
 [dependencies]
 glyph-core.workspace = true
+glyph-fonts.workspace = true
 docx-rs.workspace = true

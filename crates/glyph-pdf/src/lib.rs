@@ -38,6 +38,8 @@ pub fn read(path: &Path, progress: &mut dyn Progress) -> Result<Document> {
                 .map(|p| Block::paragraph(&p, Source::TextLayer))
                 .collect(),
             image: None,
+            // Страница PDF меряется в пунктах.
+            pt_per_unit: Some(1.0),
         });
     }
     progress.step(total, total, "готово");

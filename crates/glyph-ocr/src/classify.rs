@@ -312,6 +312,51 @@ impl Templates {
     }
 }
 
+/// Высота чернил символа в долях em (порог 128), `None` — пустой символ.
+pub fn char_height_em(face: glyph_fonts::Face, c: char) -> Option<f32> {
+    type Table = Vec<(glyph_fonts::Face, Vec<(char, f32)>)>;
+    static T: OnceLock<Table> = OnceLock::new();
+    let t = T.get_or_init(|| {
+        FACES
+            .iter()
+            .map(|&(f, _)| {
+                let font = font(f).expect("шрифт вшит");
+                let hs = charset()
+                    .into_iter()
+                    .filter_map(|c| {
+                        let (m, cov) = font.rasterize(c, 100.0);
+                        let (_, y0, _, y1) = ink_box(&cov, m.width, 128)?;
+                        Some((c, (y1 - y0 + 1) as f32 / 100.0))
+                    })
+                    .collect();
+                (f, hs)
+            })
+            .collect()
+    });
+    let hs = &t.iter().find(|(f, _)| *f == face)?.1;
+    hs.iter().find(|(ch, _)| *ch == c).map(|(_, h)| *h)
+}
+
+/// Кегль (размер шрифта, em) в пикселях по x-высоте строки, оценённой
+/// разрезанием: x-высота начертания меряется тем же способом.
+pub fn font_size_px(face: glyph_fonts::Face, x_height: f32) -> f32 {
+    static RATIO: OnceLock<Vec<(glyph_fonts::Face, f32)>> = OnceLock::new();
+    let ratios = RATIO.get_or_init(|| {
+        FACES
+            .iter()
+            .map(|&(f, _)| {
+                let font = font(f).expect("шрифт вшит");
+                (f, line_metrics(font, 100.0, 128).1 / 100.0)
+            })
+            .collect()
+    });
+    let r = ratios
+        .iter()
+        .find(|(f, _)| *f == face)
+        .map_or(0.46, |(_, r)| *r);
+    x_height / r
+}
+
 /// Строчные без выносных элементов: по ним оценивается строка.
 const X_LETTERS: &str = "оеаинтсрвкмпoeanrsucmxvwz";
 

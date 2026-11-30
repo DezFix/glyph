@@ -96,12 +96,56 @@ pub enum BlockKind {
     Image,
 }
 
+/// Как выглядит текст блока. Размер — в единицах страницы (как рамки),
+/// в пункты его переводит [`Page::pt_per_unit`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TextStyle {
+    /// Шрифт для Word («Times New Roman», «Arial»...).
+    pub font: Option<String>,
+    /// Кегль (размер шрифта) в единицах страницы.
+    pub size: Option<f32>,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+/// Выравнивание строк абзаца.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Align {
+    #[default]
+    Left,
+    Center,
+    Right,
+    Justify,
+}
+
+/// Расположение абзаца. Всё в единицах страницы; отступы — от краёв
+/// колонки текста (полей страницы).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ParaFormat {
+    pub align: Align,
+    /// Отступ слева от поля.
+    pub left: f32,
+    /// Отступ справа от поля.
+    pub right: f32,
+    /// Отступ первой строки относительно остальных (отрицательный —
+    /// выступ).
+    pub first_line: f32,
+    /// Промежуток перед абзацем сверх обычного шага строк.
+    pub space_before: f32,
+    /// Шаг строк (от базовой линии до базовой линии), если известен.
+    pub line_pitch: Option<f32>,
+    /// Базовая линия первой строки от верха страницы (для полей).
+    pub first_baseline: Option<f32>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Block {
     pub kind: BlockKind,
     pub words: Vec<Word>,
     pub bbox: Option<Rect>,
     pub source: Source,
+    pub style: TextStyle,
+    pub format: ParaFormat,
 }
 
 impl Block {
@@ -119,6 +163,8 @@ impl Block {
                 .collect(),
             bbox: None,
             source,
+            style: TextStyle::default(),
+            format: ParaFormat::default(),
         }
     }
 
@@ -146,6 +192,9 @@ pub struct Page {
     /// Картинка страницы, если её распознавали. Нужна оболочке, чтобы
     /// показать скан рядом с текстом и перераспознать отдельную зону.
     pub image: Option<Arc<Image>>,
+    /// Сколько пунктов (1/72 дюйма) в единице страницы: у PDF — 1,
+    /// у картинки — 72 / dpi. `None` — неизвестно, считается 1.
+    pub pt_per_unit: Option<f32>,
 }
 
 impl Page {
@@ -161,6 +210,15 @@ impl Page {
             if let Some(r) = &mut b.bbox {
                 *r = r.scale(sx, sy);
             }
+            // Размеры текста и отступы — по своей оси.
+            b.style.size = b.style.size.map(|v| v * sy);
+            let f = &mut b.format;
+            f.left *= sx;
+            f.right *= sx;
+            f.first_line *= sx;
+            f.space_before *= sy;
+            f.line_pitch = f.line_pitch.map(|v| v * sy);
+            f.first_baseline = f.first_baseline.map(|v| v * sy);
             for w in &mut b.words {
                 if let Some(r) = &mut w.bbox {
                     *r = r.scale(sx, sy);

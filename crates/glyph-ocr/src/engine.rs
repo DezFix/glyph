@@ -5,7 +5,7 @@ use glyph_core::{Rect, Result, Word};
 use crate::classify::{Choice, Features, Templates};
 use crate::dict::{Lang, Lexicon};
 use crate::segment::{segment, Bbox, Params};
-use crate::{Image, Line, OcrEngine};
+use crate::{Image, Line, LineStyle, OcrEngine};
 
 /// Сколько лучших символов держать для каждой буквы.
 const TOP_N: usize = 10;
@@ -41,6 +41,8 @@ fn is_homoglyph(c: char) -> bool {
 /// Распознанная буква: варианты от лучшего.
 struct GlyphGuess {
     choices: Vec<Choice>,
+    /// Высота чернил, пиксели (для кегля).
+    height: f32,
 }
 
 struct WordGuess<'a> {
@@ -450,7 +452,8 @@ fn read_word(
         .map(|g| {
             let feat = Features::of_glyph(labels, &g.comps, g.bbox, baseline, xh);
             let choices = t.classify(&feat, TOP_N, None);
-            (!choices.is_empty()).then_some(GlyphGuess { choices })
+            let height = (feat.top - feat.bottom) * xh;
+            (!choices.is_empty()).then_some(GlyphGuess { choices, height })
         })
         .collect();
     let suspect: Vec<bool> = whole
@@ -548,7 +551,8 @@ fn read_word(
                 if choices.is_empty() {
                     continue;
                 }
-                Some(GlyphGuess { choices })
+                let height = (feat.top - feat.bottom) * xh;
+                Some(GlyphGuess { choices, height })
             };
             let g = guess.expect("ответ есть");
             let width = (atoms[j - 1].x1 - atoms[i].x0 + 1) as f32 / xh;
@@ -642,6 +646,63 @@ fn thinnest_column(labels: &crate::components::Labels, g: &crate::segment::Glyph
     })
 }
 
+/// Уверенно узнанная буква голосует за начертание своего эталона.
+const FACE_VOTE: f32 = 0.05;
+
+/// Начертание строки: за какое больше голосов уверенно узнанных букв.
+fn line_face(ws: &[WordGuess]) -> Option<glyph_fonts::Face> {
+    let mut votes = vec![0usize; glyph_fonts::FACES.len()];
+    for g in ws.iter().flat_map(|w| &w.glyphs) {
+        let c = g.choices[0];
+        if c.dist <= FACE_VOTE && c.ch.is_alphabetic() {
+            votes[c.face as usize] += 1;
+        }
+    }
+    let (best, &n) = votes.iter().enumerate().max_by_key(|v| v.1)?;
+    (n >= 3).then(|| glyph_fonts::FACES[best].0)
+}
+
+/// На сколько пикселей бинаризация удлиняет букву по высоте.
+const INK_SPREAD: f32 = 0.5;
+
+/// Кегль строки (em, пиксели): медиана по уверенно узнанным буквам и
+/// цифрам — высота чернил против высоты той же буквы в шрифте. Не
+/// зависит от того, каких букв в языке больше (x-высота зависит).
+fn line_size(ws: &[WordGuess], face: glyph_fonts::Face) -> f32 {
+    let mut v: Vec<f32> = ws
+        .iter()
+        .flat_map(|w| &w.glyphs)
+        .filter(|g| g.choices[0].dist <= FACE_VOTE && g.choices[0].ch.is_alphanumeric())
+        .filter_map(|g| {
+            let em = crate::classify::char_height_em(face, g.choices[0].ch)?;
+            // Бинаризация утолщает буквы примерно на пиксель.
+            Some((g.height - INK_SPREAD) / em)
+        })
+        .collect();
+    if v.len() < 3 {
+        return 0.0;
+    }
+    v.sort_by(f32::total_cmp);
+    v[v.len() / 2]
+}
+
+/// Растянуть строку по вертикали в `fy` раз (рамки, базовая линия,
+/// x-высота, кегль — он мерился по высотам букв).
+fn stretch_line(mut l: Line, fy: f32) -> Line {
+    l.y *= fy;
+    l.h *= fy;
+    for w in &mut l.words {
+        if let Some(r) = &mut w.bbox {
+            r.y *= fy;
+            r.h *= fy;
+        }
+    }
+    l.style.baseline *= fy;
+    l.style.x_height *= fy;
+    l.style.size *= fy;
+    l
+}
+
 /// Прочитать все слова строки.
 fn read_line<'a>(
     labels: &crate::components::Labels,
@@ -679,8 +740,14 @@ impl OcrEngine for TemplateEngine {
         "glyph"
     }
 
-    fn lines(&self, page: &Image) -> Result<Vec<Line>> {
+    fn read(&self, page: &Image) -> Result<(Vec<Line>, (f32, f32))> {
         let prepared = crate::prep::prepare(page);
+        let k = prepared.scale as f32;
+        let fy = prepared.stretch_y;
+        let size = (
+            prepared.gray.width as f32 / k,
+            prepared.gray.height as f32 / k * fy,
+        );
         let seg = segment(&prepared.ink, self.params);
         let templates = Templates::get();
 
@@ -729,7 +796,7 @@ impl OcrEngine for TemplateEngine {
             langs: page_langs(lex, &lines, page_script),
         });
 
-        Ok(lines
+        let out = lines
             .into_iter()
             .filter(|(_, ws)| !ws.is_empty())
             .map(|(bbox, ws)| {
@@ -793,9 +860,22 @@ impl OcrEngine for TemplateEngine {
                     w: r.w,
                     h: r.h,
                     words,
+                    style: LineStyle {
+                        x_height: ws[0].xh / k,
+                        baseline: ws[0].baseline / k,
+                        face: line_face(&ws),
+                        size: line_face(&ws).map_or(0.0, |f| line_size(&ws, f) / k),
+                    },
                 }
             })
-            .collect())
+            .collect::<Vec<_>>();
+        // Пропорции листа на снимке — по бумаге: вертикаль на выходе.
+        let out = if fy == 1.0 {
+            out
+        } else {
+            out.into_iter().map(|l| stretch_line(l, fy)).collect()
+        };
+        Ok((out, size))
     }
 }
 

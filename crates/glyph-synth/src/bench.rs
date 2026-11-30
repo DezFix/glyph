@@ -260,6 +260,146 @@ pub fn run_prep(
     Ok(rows)
 }
 
+/// Замер вёрстки: шрифт, кегль, поля и шаг строк, найденные движком,
+/// против того, как страница нарисована.
+#[derive(Debug, Clone)]
+pub struct LayoutRow {
+    pub condition: &'static str,
+    pub lang: &'static str,
+    /// Доля текста (по символам) в абзацах с правильным шрифтом.
+    pub font_ok: f64,
+    /// Кегль: правда и медиана найденного по абзацам, пункты.
+    pub size_true: f32,
+    pub size_found: f32,
+    /// Левое и верхнее поле (до базовой линии первой строки): правда и
+    /// найдено, мм.
+    pub left_true: f32,
+    pub left_found: f32,
+    pub base_true: f32,
+    pub base_found: f32,
+    /// Шаг строк: правда и найдено, пункты.
+    pub pitch_true: f32,
+    pub pitch_found: f32,
+    /// Доля абзацев, выровненных влево (стенд рисует только так).
+    pub left_aligned: f64,
+    /// Доля абзацев, которые Word разобьёт на строки так же, как в
+    /// оригинале (по ширинам букв шрифта в полях и отступах из DOCX).
+    pub breaks_ok: f64,
+}
+
+/// Прогнать движок и сравнить вёрстку.
+pub fn run_layout(conditions: &[Condition], langs: &[&str]) -> Vec<LayoutRow> {
+    let engine = glyph_ocr::default_engine();
+    let mut rows = Vec::new();
+    for c in conditions {
+        for (lang, text) in crate::corpus::ALL {
+            if !langs.contains(&lang) {
+                continue;
+            }
+            let page = render(text, &c.spec);
+            let img = degrade(&page.image, &c.degrade);
+            let Ok(ocr) = engine.recognize_page(&img.to_image()) else {
+                continue;
+            };
+            // У снимка лист выпрямлен в своём масштабе: разрешение — по
+            // ширине листа (как при выборе формата бумаги в конвертере).
+            let dpi = if c.degrade.margin > 0.0 {
+                ocr.width / (c.spec.page_mm.0 / 25.4)
+            } else {
+                c.spec.dpi
+            };
+            let pt = 72.0 / dpi;
+            let mm = 25.4 / dpi;
+            let font = glyph_fonts::font(c.spec.face).expect("шрифт вшит");
+            let px = c.spec.size_pt * c.spec.dpi / 72.0;
+            let lm = font.horizontal_line_metrics(px).expect("метрики");
+            let blocks: Vec<&glyph_core::Block> = ocr
+                .blocks
+                .iter()
+                .filter(|b| b.format.first_baseline.is_some())
+                .collect();
+            let chars = |b: &&glyph_core::Block| b.text().chars().count();
+            let total: usize = blocks.iter().map(chars).sum();
+            let want = c.spec.face.family.docx_name();
+            let ok: usize = blocks
+                .iter()
+                .filter(|b| b.style.font.as_deref() == Some(want))
+                .map(chars)
+                .sum();
+            let med = |mut v: Vec<f32>| {
+                if v.is_empty() {
+                    return f32::NAN;
+                }
+                v.sort_by(f32::total_cmp);
+                v[v.len() / 2]
+            };
+            // Переносы, как их сделает Word по DOCX (после подгонки кегля).
+            let mut page_model = glyph_core::Page {
+                width: ocr.width,
+                height: ocr.height,
+                blocks: ocr.blocks.clone(),
+                pt_per_unit: Some(pt),
+                ..Default::default()
+            };
+            glyph_export::fit_page(&mut page_model);
+            let geo = glyph_export::geometry(&page_model);
+            let (mut breaks_ok, mut breaks_n) = (0usize, 0usize);
+            if let Some(g) = geo {
+                for b in page_model
+                    .blocks
+                    .iter()
+                    .filter(|b| b.format.first_baseline.is_some())
+                {
+                    let Some(sz) = b.style.size.map(|s| (s * pt * 2.0).round() / 2.0) else {
+                        continue;
+                    };
+                    if let Some(ok) = glyph_export::breaks_match(b, &g, pt, sz) {
+                        breaks_n += 1;
+                        breaks_ok += usize::from(ok);
+                    }
+                }
+            }
+            let blocks: Vec<&glyph_core::Block> = page_model
+                .blocks
+                .iter()
+                .filter(|b| b.format.first_baseline.is_some())
+                .collect();
+            let left_aligned = blocks
+                .iter()
+                .filter(|b| b.format.align == glyph_core::Align::Left)
+                .count();
+            rows.push(LayoutRow {
+                condition: c.name,
+                lang,
+                font_ok: ok as f64 / total.max(1) as f64,
+                size_true: c.spec.size_pt,
+                size_found: med(blocks
+                    .iter()
+                    .filter_map(|b| b.style.size)
+                    .map(|s| s * pt)
+                    .collect()),
+                left_true: c.spec.margin_mm,
+                left_found: blocks
+                    .iter()
+                    .filter_map(|b| b.bbox)
+                    .map(|r| r.x * mm)
+                    .fold(f32::INFINITY, f32::min),
+                base_true: c.spec.margin_mm + lm.ascent * 25.4 / c.spec.dpi,
+                base_found: blocks[0].format.first_baseline.unwrap_or(f32::NAN) * mm,
+                pitch_true: lm.new_line_size * c.spec.line_spacing * 72.0 / c.spec.dpi,
+                pitch_found: med(blocks
+                    .iter()
+                    .filter_map(|b| b.format.line_pitch)
+                    .map(|p| p * pt)
+                    .collect()),
+                left_aligned: left_aligned as f64 / blocks.len().max(1) as f64,
+                breaks_ok: breaks_ok as f64 / breaks_n.max(1) as f64,
+            });
+        }
+    }
+    rows
+}
+
 /// Замер разрезания на строки, слова и буквы.
 #[derive(Debug, Clone, Default)]
 pub struct SegRow {

@@ -29,6 +29,9 @@ pub struct Prepared {
     /// Лист на снимке (углы в пикселях исходной картинки), если картинка
     /// была снимком и лист выпрямлен; дальше всё в координатах листа.
     pub page: Option<crate::page::Quad>,
+    /// Поправка вертикали выпрямленного снимка до пропорций бумаги:
+    /// y и высоты на выходе умножаются на неё (см. [`crate::page::paper_stretch`]).
+    pub stretch_y: f32,
     /// Во сколько раз страница увеличена (1 или 2): координаты в `gray`
     /// и `ink` делятся на него, чтобы попасть в исходную картинку.
     pub scale: u32,
@@ -41,8 +44,10 @@ pub struct Prepared {
 pub fn prepare(img: &Image) -> Prepared {
     let mut gray = Gray::from_image(img);
     let mut page = None;
+    let mut stretch_y = 1.0;
     if let Some(q) = crate::page::find_page(&gray) {
         if let Some(flat) = crate::page::rectify(&gray, &q) {
+            stretch_y = crate::page::paper_stretch(flat.width as f32, flat.height as f32);
             gray = flat;
             page = Some(q);
         }
@@ -80,6 +85,7 @@ pub fn prepare(img: &Image) -> Prepared {
         ink,
         skew: angle,
         page,
+        stretch_y,
         scale,
         noise,
         specks,
