@@ -22,7 +22,7 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       # PDFium для теста рендера (dist/ находит отладочная сборка).
-      - run: python scripts/fetch-runtime.py ${{ runner.os == 'Windows' && 'windows' || 'linux' }} --only-pdfium
+      - run: python scripts/fetch-pdfium.py ${{ runner.os == 'Windows' && 'windows' || 'linux' }}
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all
@@ -41,8 +41,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: cargo build --release -p glyph-cli -p glyph-app
-      - name: Fetch ONNX Runtime, OCR models and PDFium
-        run: python scripts/fetch-runtime.py windows
+      - name: Fetch PDFium
+        run: python scripts/fetch-pdfium.py windows
       - name: Package
         shell: pwsh
         run: |

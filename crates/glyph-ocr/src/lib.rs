@@ -1,14 +1,14 @@
-//! OCR-движки Glyph. Первая реализация — [`PpOcr`]: модели PaddleOCR
-//! (поиск строк DBNet + распознавание CRNN/SVTR) через ONNX Runtime.
+//! OCR Glyph: интерфейс движка распознавания и сборка строк в абзацы.
+//!
+//! Распознавание без нейросетей и обученных моделей: свой движок на
+//! эталонах букв, которые программа рисует из шрифтов, и словарях.
 
 mod layout;
-mod ppocr;
 
 use glyph_core::{Block, Error, Rect, Result, Word};
 
 pub use glyph_core::Image;
 pub use layout::blocks_from_lines;
-pub use ppocr::{PpOcr, PpOcrConfig};
 
 pub fn image_from_dynamic(img: image::DynamicImage) -> Image {
     let rgb = img.into_rgb8();
@@ -90,7 +90,12 @@ pub trait OcrEngine: Send + Sync {
     }
 }
 
-/// Заглушка, пока модели не установлены: честно сообщает об этом.
+/// Движок, которым пользуются CLI, окно и стенд замера.
+pub fn default_engine() -> Box<dyn OcrEngine> {
+    Box::new(NotInstalled)
+}
+
+/// Заглушка, пока движок распознавания не готов: честно сообщает об этом.
 pub struct NotInstalled;
 
 impl OcrEngine for NotInstalled {
@@ -98,7 +103,7 @@ impl OcrEngine for NotInstalled {
         "none"
     }
     fn lines(&self, _: &Image) -> Result<Vec<Line>> {
-        Err(Error::Other("OCR-модели не установлены".into()))
+        Err(Error::Other("движок распознавания ещё не готов".into()))
     }
 }
 

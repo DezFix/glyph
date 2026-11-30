@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
 use glyph_core::{Progress, Tool};
-use glyph_ocr::{OcrEngine, PpOcr, PpOcrConfig};
+use glyph_ocr::OcrEngine;
 
 #[derive(Parser)]
 #[command(name = "glyph", version, about = "Glyph: офлайн-инструменты для PDF")]
@@ -22,15 +22,6 @@ enum Cmd {
         /// Куда сохранить; по умолчанию рядом с исходником, .docx
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// Папка OCR-моделей (det.onnx, rec.onnx); по умолчанию models рядом с программой
-        #[arg(long, env = "GLYPH_MODELS")]
-        models: Option<PathBuf>,
-        /// Библиотека ONNX Runtime; по умолчанию onnxruntime рядом с программой
-        #[arg(long, env = "GLYPH_ORT")]
-        ort: Option<PathBuf>,
-        /// Потоков процессора для OCR
-        #[arg(long, default_value_t = 2)]
-        threads: usize,
     },
     /// Показать доступные модули
     Tools,
@@ -46,39 +37,10 @@ impl Progress for Stderr {
     }
 }
 
-fn exe_dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_owned))
-        .unwrap_or_default()
-}
-
-fn load_engine(
-    models: Option<PathBuf>,
-    ort: Option<PathBuf>,
-    threads: usize,
-) -> Box<dyn OcrEngine> {
-    let models = models.unwrap_or_else(|| exe_dir().join("models"));
-    if !models.join("det.onnx").exists() {
-        return Box::new(glyph_ocr::NotInstalled);
-    }
-    let lib = if cfg!(windows) {
-        "onnxruntime.dll"
-    } else {
-        "libonnxruntime.so"
-    };
-    let ort = ort.or_else(|| Some(exe_dir().join(lib)).filter(|p| p.exists()));
-    let cfg = PpOcrConfig {
-        threads,
-        ..Default::default()
-    };
-    match PpOcr::load(&models, ort.as_deref(), cfg) {
-        Ok(e) => Box::new(e),
-        Err(e) => {
-            eprintln!("OCR недоступен: {e}");
-            Box::new(glyph_ocr::NotInstalled)
-        }
-    }
+/// Движок распознавания. Свой движок без нейросетей ещё в работе,
+/// пока сканы пропускаются, а текстовый слой PDF конвертируется.
+fn engine() -> Box<dyn OcrEngine> {
+    glyph_ocr::default_engine()
 }
 
 fn convert_file(input: &Path, output: Option<PathBuf>, engine: Box<dyn OcrEngine>) -> Result<()> {
@@ -101,7 +63,7 @@ fn convert_file(input: &Path, output: Option<PathBuf>, engine: Box<dyn OcrEngine
     }
     if !report.skipped_pages.is_empty() {
         println!(
-            "Не распознаны (нет моделей или неподдерживаемый скан): стр. {:?}",
+            "Не распознаны (движок распознавания ещё не готов): стр. {:?}",
             report.skipped_pages
         );
     }
@@ -117,13 +79,7 @@ fn run(cli: Cli) -> Result<()> {
                 println!("{:<10} {}  ({})", t.id(), t.title(), t.accepts().join(", "));
             }
         }
-        Cmd::Convert {
-            input,
-            output,
-            models,
-            ort,
-            threads,
-        } => convert_file(&input, output, load_engine(models, ort, threads))?,
+        Cmd::Convert { input, output } => convert_file(&input, output, engine())?,
     }
     Ok(())
 }
@@ -172,7 +128,7 @@ fn main() -> ExitCode {
         let mut failed = false;
         for input in args.iter().map(PathBuf::from) {
             println!("{}", input.display());
-            if let Err(e) = convert_file(&input, None, load_engine(None, None, 2)) {
+            if let Err(e) = convert_file(&input, None, engine()) {
                 eprintln!("Ошибка: {e:#}");
                 failed = true;
             }

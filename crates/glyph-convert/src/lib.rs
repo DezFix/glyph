@@ -87,7 +87,7 @@ impl Convert {
         let mut doc = if IMAGE_EXT.contains(&ext.as_str()) {
             if !self.has_ocr() {
                 return Err(Error::Other(
-                    "для картинок нужны OCR-модели (--models)".into(),
+                    "для картинок нужен движок распознавания, он ещё не готов".into(),
                 ));
             }
             let img = glyph_ocr::load_image(input)?;

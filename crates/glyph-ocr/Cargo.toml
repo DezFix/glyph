@@ -1,11 +1,10 @@
 [package]
 name = "glyph-ocr"
-description = "Интерфейс OCR-движков Glyph"
+description = "Распознавание текста Glyph без нейросетей"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 glyph-core.workspace = true
-ort.workspace = true
 image.workspace = true

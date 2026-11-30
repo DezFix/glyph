@@ -1,0 +1,9 @@
+[package]
+name = "glyph-fonts"
+description = "Свободные шрифты Glyph (Liberation, SIL OFL 1.1) для эталонов букв и тестов"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fontdue.workspace = true

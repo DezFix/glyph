@@ -1,0 +1,19 @@
+[package]
+name = "glyph-synth"
+description = "Стенд Glyph: страницы с известным текстом, искажения скана, доля ошибок"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "glyph-bench"
+path = "src/bin/glyph-bench.rs"
+
+[dependencies]
+glyph-core.workspace = true
+glyph-fonts.workspace = true
+glyph-ocr.workspace = true
+fontdue.workspace = true
+image.workspace = true
+clap.workspace = true
+anyhow.workspace = true

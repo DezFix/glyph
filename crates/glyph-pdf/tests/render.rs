@@ -1,5 +1,5 @@
 //! Рендер через PDFium. Если библиотеки нет (её кладёт
-//! `scripts/fetch-runtime.py --only-pdfium`), тест пропускается.
+//! `scripts/fetch-pdfium.py`), тест пропускается.
 
 use glyph_pdf::render;
 use lopdf::content::{Content, Operation};

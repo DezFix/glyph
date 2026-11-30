@@ -3,3 +3,5 @@
 *.txt
 !README*
 /dist
+!crates/glyph-synth/corpus/*.txt
+!assets/fonts/*.txt
