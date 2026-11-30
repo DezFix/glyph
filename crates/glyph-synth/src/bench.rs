@@ -226,6 +226,184 @@ pub fn run_prep(
     Ok(rows)
 }
 
+/// Замер разрезания на строки, слова и буквы.
+#[derive(Debug, Clone, Default)]
+pub struct SegRow {
+    pub condition: &'static str,
+    pub lang: &'static str,
+    /// Букв в правильном ответе.
+    pub chars: usize,
+    /// Буква найдена ровно одним кандидатом, и в нём больше ничего нет.
+    pub chars_ok: usize,
+    /// Буква слиплась с соседней в одного кандидата.
+    pub merged: usize,
+    /// Из слипшихся: у кандидата есть место разреза на каждой границе букв.
+    pub merged_cuttable: usize,
+    /// Буква развалилась на несколько кандидатов.
+    pub split: usize,
+    /// Буква не найдена совсем.
+    pub missed: usize,
+    pub words: usize,
+    pub words_ok: usize,
+    pub lines: usize,
+    pub lines_ok: usize,
+    pub lines_found: usize,
+    pub time: Duration,
+}
+
+/// Сравнить разрезание с правильными рамками букв.
+pub fn score_segmentation(page: &crate::Synth, seg: &glyph_ocr::segment::Segmentation) -> SegRow {
+    use std::collections::{HashMap, HashSet};
+
+    // Правильные строка и слово каждой буквы (в порядке page.chars).
+    let mut gt: Vec<(usize, usize)> = Vec::new();
+    let (mut gl, mut gw) = (0usize, 0usize);
+    for line in page.lines.iter().filter(|l| !l.trim().is_empty()) {
+        for word in line.split(' ').filter(|w| !w.is_empty()) {
+            gt.extend(std::iter::repeat_n((gl, gw), word.chars().count()));
+            gw += 1;
+        }
+        gl += 1;
+    }
+    assert_eq!(gt.len(), page.chars.len(), "буквы и текст не совпали");
+
+    // Найденные кандидаты: (строка, (строка, слово), рамка, разрезы, x-высота).
+    let mut found = Vec::new();
+    for (li, l) in seg.lines.iter().enumerate() {
+        for (wi, w) in l.words.iter().enumerate() {
+            for g in &w.glyphs {
+                found.push((li, (li, wi), g.bbox, g.cuts.clone(), l.x_height));
+            }
+        }
+    }
+    let center = |b: &glyph_ocr::segment::Bbox| {
+        (
+            (b.x0 + b.x1) as f32 / 2.0 + 0.5,
+            (b.y0 + b.y1) as f32 / 2.0 + 0.5,
+        )
+    };
+
+    // Буква → кандидат, содержащий её центр (самый маленький из таких).
+    let assign: Vec<Option<usize>> = page
+        .chars
+        .iter()
+        .map(|c| {
+            let (cx, cy) = (c.bbox.x + c.bbox.w / 2.0, c.bbox.y + c.bbox.h / 2.0);
+            found
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.2.contains(cx, cy))
+                .min_by_key(|(_, f)| f.2.width() * f.2.height())
+                .map(|(i, _)| i)
+        })
+        .collect();
+    let mut per_glyph: HashMap<usize, usize> = HashMap::new();
+    let mut members: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (ci, g) in assign.iter().enumerate() {
+        if let Some(g) = g {
+            *per_glyph.entry(*g).or_default() += 1;
+            members.entry(*g).or_default().push(ci);
+        }
+    }
+    // Слипшиеся кандидаты, которые можно разрезать по найденным местам.
+    let mut cuttable: HashSet<usize> = HashSet::new();
+    for (g, cs) in &members {
+        if cs.len() < 2 {
+            continue;
+        }
+        let (cuts, xh) = (&found[*g].3, found[*g].4);
+        let ok = cs.windows(2).all(|w| {
+            let (a, b) = (&page.chars[w[0]].bbox, &page.chars[w[1]].bbox);
+            let boundary = (a.x + a.w + b.x) / 2.0;
+            cuts.iter()
+                .any(|&x| (x as f32 + 0.5 - boundary).abs() <= 0.2 * xh)
+        });
+        if ok {
+            cuttable.insert(*g);
+        }
+    }
+    let mut row = SegRow {
+        chars: page.chars.len(),
+        lines_found: seg.lines.len(),
+        ..Default::default()
+    };
+    for (ci, c) in page.chars.iter().enumerate() {
+        let inside = found
+            .iter()
+            .filter(|f| {
+                let (x, y) = center(&f.2);
+                x >= c.bbox.x
+                    && x <= c.bbox.x + c.bbox.w
+                    && y >= c.bbox.y
+                    && y <= c.bbox.y + c.bbox.h
+            })
+            .count();
+        match assign[ci] {
+            None => row.missed += 1,
+            Some(g) if per_glyph[&g] > 1 => {
+                row.merged += 1;
+                if cuttable.contains(&g) {
+                    row.merged_cuttable += 1;
+                }
+            }
+            Some(_) if inside > 1 => row.split += 1,
+            Some(_) => row.chars_ok += 1,
+        }
+    }
+
+    // Слово (строка) правильно, если все его буквы попали в один найденный
+    // элемент, а в нём нет букв из других слов (строк).
+    let check = |key: &dyn Fn(usize) -> usize, found_key: &dyn Fn(usize) -> (usize, usize)| {
+        let mut gt_to_found: HashMap<usize, HashSet<(usize, usize)>> = HashMap::new();
+        let mut found_to_gt: HashMap<(usize, usize), HashSet<usize>> = HashMap::new();
+        for (ci, a) in assign.iter().enumerate() {
+            let k = key(ci);
+            let fk = match a {
+                Some(g) => found_key(*g),
+                None => (usize::MAX, ci),
+            };
+            gt_to_found.entry(k).or_default().insert(fk);
+            found_to_gt.entry(fk).or_default().insert(k);
+        }
+        let ok = gt_to_found
+            .values()
+            .filter(|fs| fs.len() == 1 && found_to_gt[fs.iter().next().unwrap()].len() == 1)
+            .count();
+        (gt_to_found.len(), ok)
+    };
+    (row.words, row.words_ok) = check(&|ci| gt[ci].1, &|g| found[g].1);
+    (row.lines, row.lines_ok) = check(&|ci| gt[ci].0, &|g| (found[g].0, 0));
+    row
+}
+
+/// Прогнать подготовку и разрезание.
+pub fn run_seg(
+    conditions: &[Condition],
+    langs: &[&str],
+    params: glyph_ocr::segment::Params,
+) -> Vec<SegRow> {
+    let mut rows = Vec::new();
+    for c in conditions {
+        for (lang, text) in crate::corpus::ALL {
+            if !langs.contains(&lang) {
+                continue;
+            }
+            let page = render(text, &c.spec);
+            let img = degrade(&page.image, &c.degrade);
+            let started = Instant::now();
+            let p = glyph_ocr::prep::prepare(&img.to_image());
+            let seg = glyph_ocr::segment::segment(&p.ink, params);
+            let time = started.elapsed();
+            let mut row = score_segmentation(&page, &seg);
+            row.condition = c.name;
+            row.lang = lang;
+            row.time = time;
+            rows.push(row);
+        }
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,6 +442,14 @@ mod tests {
         let rows = run_prep(c, &["uk"], None).unwrap();
         assert!(rows[0].f > 0.9, "{:?}", rows[0]);
         assert_eq!(rows[0].skew_found, 0.0);
+    }
+
+    #[test]
+    fn segmentation_of_clean_page_is_mostly_right() {
+        let rows = run_seg(&conditions()[..1], &["en"], Default::default());
+        let r = &rows[0];
+        assert!(r.chars_ok as f64 / r.chars as f64 > 0.9, "{r:?}");
+        assert!(r.lines_ok as f64 / r.lines as f64 > 0.9, "{r:?}");
     }
 
     #[test]

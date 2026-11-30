@@ -22,6 +22,12 @@ struct Args {
     /// Замерить подготовку скана (бинаризация, наклон, чистка) вместо распознавания
     #[arg(long)]
     prep: bool,
+    /// Замерить разрезание на строки, слова и буквы
+    #[arg(long)]
+    seg: bool,
+    /// Порог границы слова (доля x-высоты) для --seg
+    #[arg(long)]
+    word_gap: Option<f32>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -33,6 +39,14 @@ fn main() -> anyhow::Result<()> {
     let langs: Vec<&str> = args.lang.iter().map(String::as_str).collect();
     if args.prep {
         return prep(&conds, &langs, args.save.as_deref());
+    }
+    if args.seg {
+        let mut p = glyph_ocr::segment::Params::default();
+        if let Some(g) = args.word_gap {
+            p.word_gap = g;
+        }
+        seg(&conds, &langs, p);
+        return Ok(());
     }
     let engine = glyph_ocr::default_engine();
     println!("движок: {}", engine.name());
@@ -100,4 +114,50 @@ fn prep(
         rows.iter().map(|r| r.f_otsu).sum::<f64>() / n * 100.0
     );
     Ok(())
+}
+
+fn seg(conds: &[bench::Condition], langs: &[&str], p: glyph_ocr::segment::Params) {
+    let rows = bench::run_seg(conds, langs, p);
+    let pct = |a: usize, b: usize| a as f64 / b.max(1) as f64 * 100.0;
+    println!(
+        "{:<30} {:>4} {:>7} {:>8} {:>9} {:>7} {:>7} {:>7} {:>10} {:>7}",
+        "условие",
+        "язык",
+        "буквы",
+        "слиплись",
+        "из них ✂",
+        "развал",
+        "слова",
+        "строки",
+        "строк/надо",
+        "время"
+    );
+    for r in &rows {
+        println!(
+            "{:<30} {:>4} {:>6.1}% {:>7.1}% {:>8.1}% {:>6.1}% {:>6.1}% {:>6.1}% {:>5}/{:<4} {:>5.0}мс",
+            r.condition,
+            r.lang,
+            pct(r.chars_ok, r.chars),
+            pct(r.merged, r.chars),
+            pct(r.merged_cuttable, r.merged),
+            pct(r.split, r.chars),
+            pct(r.words_ok, r.words),
+            pct(r.lines_ok, r.lines),
+            r.lines_found,
+            r.lines,
+            r.time.as_secs_f64() * 1000.0
+        );
+    }
+    let sum = |f: fn(&bench::SegRow) -> usize| rows.iter().map(f).sum::<usize>();
+    println!(
+        "{:<30} {:>4} {:>6.1}% {:>7.1}% {:>8.1}% {:>6.1}% {:>6.1}% {:>6.1}%",
+        "всего",
+        "",
+        pct(sum(|r| r.chars_ok), sum(|r| r.chars)),
+        pct(sum(|r| r.merged), sum(|r| r.chars)),
+        pct(sum(|r| r.merged_cuttable), sum(|r| r.merged)),
+        pct(sum(|r| r.split), sum(|r| r.chars)),
+        pct(sum(|r| r.words_ok), sum(|r| r.words)),
+        pct(sum(|r| r.lines_ok), sum(|r| r.lines))
+    );
 }

@@ -8,6 +8,7 @@ pub mod components;
 mod layout;
 pub mod prep;
 pub mod raster;
+pub mod segment;
 pub mod skew;
 
 use glyph_core::{Block, Error, Rect, Result, Word};

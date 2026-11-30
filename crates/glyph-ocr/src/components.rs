@@ -30,6 +30,12 @@ pub struct Labels {
     pub comps: Vec<Comp>,
 }
 
+impl std::fmt::Debug for Labels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Labels({} областей)", self.comps.len())
+    }
+}
+
 fn find(parent: &mut [u32], mut a: u32) -> u32 {
     while parent[a as usize] != a {
         parent[a as usize] = parent[parent[a as usize] as usize];
