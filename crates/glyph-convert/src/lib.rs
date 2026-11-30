@@ -119,7 +119,13 @@ impl Convert {
                 }
                 progress.check()?;
                 progress.step(i, total, &format!("распознавание стр. {}", page.number));
-                match glyph_pdf::page_scan(input, page.number)? {
+                // Сначала картинка как есть (родное разрешение), а если lopdf
+                // её не прочитал (CCITT, JBIG2...) — рендер PDFium в 300 dpi.
+                let scan = match glyph_pdf::page_scan(input, page.number)? {
+                    Some(img) => Some(img),
+                    None => glyph_pdf::render::render_for_ocr(input, page.number, 300.0)?,
+                };
+                match scan {
                     Some(img) => {
                         self.ocr_page(page, glyph_ocr::image_from_dynamic(img))?;
                         report.ocr_pages.push(page.number);

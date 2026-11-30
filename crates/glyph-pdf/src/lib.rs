@@ -1,8 +1,12 @@
-//! Общий PDF-слой. Сейчас: чтение текстового слоя через `lopdf`.
-//! Дальше: рендер страниц в картинки (PDFium) для OCR и запись PDF
+//! Общий PDF-слой: текстовый слой и картинки сканов через `lopdf`,
+//! рендер страниц через PDFium ([`render`]). Дальше — запись PDF
 //! для модулей «Страницы», «Сжатие», «Аннотации».
 
+pub mod render;
+
 use std::path::Path;
+
+pub use render::PdfiumDoc;
 
 use glyph_core::{Block, Document, Error, Page, Progress, Result, Source};
 use lopdf::Object;

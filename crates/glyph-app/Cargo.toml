@@ -1,0 +1,19 @@
+[package]
+name = "glyph-app"
+description = "Оконное приложение Glyph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "glyph-app"
+path = "src/main.rs"
+
+[dependencies]
+glyph-core.workspace = true
+glyph-pdf.workspace = true
+glyph-i18n.workspace = true
+eframe.workspace = true
+rfd.workspace = true
+serde.workspace = true
+image.workspace = true

@@ -14,12 +14,21 @@ glyph-pdf = { path = "crates/glyph-pdf" }
 glyph-ocr = { path = "crates/glyph-ocr" }
 glyph-export = { path = "crates/glyph-export" }
 glyph-convert = { path = "crates/glyph-convert" }
+glyph-i18n = { path = "crates/glyph-i18n" }
 thiserror = "2"
 anyhow = "1"
 lopdf = "0.47"
 docx-rs = "0.4"
 clap = { version = "4", features = ["derive", "env"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff"] }
+fluent-bundle = "0.16"
+fluent-syntax = "0.12"
+unic-langid = "0.9"
+sys-locale = "0.3"
+eframe = { version = "0.37", features = ["persistence"] }
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+pdfium-render = "0.9"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
 
 [profile.release]

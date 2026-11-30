@@ -1,0 +1,12 @@
+[package]
+name = "glyph-i18n"
+description = "Переводы интерфейса Glyph: русский, украинский, английский"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fluent-bundle.workspace = true
+fluent-syntax.workspace = true
+unic-langid.workspace = true
+sys-locale.workspace = true
