@@ -73,6 +73,16 @@ pub fn conditions() -> Vec<Condition> {
             },
         },
         Condition {
+            name: "бледная печать",
+            spec: spec(Family::Serif, 11.0, 300.0),
+            degrade: Degrade {
+                contrast: 0.3,
+                noise: 5.0,
+                seed: 3,
+                ..d()
+            },
+        },
+        Condition {
             name: "ч/б скан (порог)",
             spec: spec(Family::Serif, 11.0, 300.0),
             degrade: Degrade {
@@ -156,6 +166,66 @@ pub fn run(
     Ok(rows)
 }
 
+/// Замер подготовки скана на одной странице.
+#[derive(Debug, Clone)]
+pub struct PrepRow {
+    pub condition: &'static str,
+    pub lang: &'static str,
+    /// F-мера маски чернил после подготовки против чистой страницы.
+    pub f: f64,
+    /// То же для простого порога Оцу без подготовки (для сравнения).
+    pub f_otsu: f64,
+    pub skew_true: f32,
+    pub skew_found: f32,
+    pub noise: f32,
+    pub specks: usize,
+    pub time: Duration,
+}
+
+/// Прогнать подготовку скана: бинаризацию, наклон, чистку.
+pub fn run_prep(
+    conditions: &[Condition],
+    langs: &[&str],
+    save: Option<&Path>,
+) -> std::io::Result<Vec<PrepRow>> {
+    use glyph_ocr::binarize::otsu;
+    use glyph_ocr::prep::{f_measure, prepare};
+    use glyph_ocr::raster::Bitmap;
+
+    let mut rows = Vec::new();
+    for (ci, c) in conditions.iter().enumerate() {
+        for (lang, text) in crate::corpus::ALL {
+            if !langs.contains(&lang) {
+                continue;
+            }
+            let page = render(text, &c.spec);
+            let truth = Bitmap::threshold(&page.image, 128);
+            let img = degrade(&page.image, &c.degrade);
+            let started = Instant::now();
+            let p = prepare(&img.to_image());
+            let time = started.elapsed();
+            if let Some(dir) = save {
+                std::fs::create_dir_all(dir)?;
+                p.ink
+                    .to_gray()
+                    .save_png(&dir.join(format!("{ci:02}-{lang}-ink.png")))?;
+            }
+            rows.push(PrepRow {
+                condition: c.name,
+                lang,
+                f: f_measure(&p.ink, &truth),
+                f_otsu: f_measure(&Bitmap::threshold(&img, otsu(&img)), &truth),
+                skew_true: c.degrade.skew_deg,
+                skew_found: p.skew,
+                noise: p.noise,
+                specks: p.specks,
+                time,
+            });
+        }
+    }
+    Ok(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,6 +256,14 @@ mod tests {
         let rows = run(&glyph_ocr::NotInstalled, c, &["en"], None).unwrap();
         assert_eq!(rows[0].cer, 1.0);
         assert!(rows[0].error.is_some());
+    }
+
+    #[test]
+    fn prep_on_clean_page_matches_truth() {
+        let c = &conditions()[..1];
+        let rows = run_prep(c, &["uk"], None).unwrap();
+        assert!(rows[0].f > 0.9, "{:?}", rows[0]);
+        assert_eq!(rows[0].skew_found, 0.0);
     }
 
     #[test]

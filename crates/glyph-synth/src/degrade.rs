@@ -5,7 +5,7 @@ use crate::Gray;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Degrade {
-    /// Наклон листа, градусы (против часовой стрелки).
+    /// Наклон листа, градусы (положительный — по часовой стрелке).
     pub skew_deg: f32,
     /// Размытие (сигма гауссова ядра, пиксели).
     pub blur: f32,
@@ -15,6 +15,8 @@ pub struct Degrade {
     pub noise: f32,
     /// Доля случайных чёрных и белых точек (0–1).
     pub speckle: f32,
+    /// Контраст печати: 1 — как есть, 0.3 — бледный тонер (0 считается за 1).
+    pub contrast: f32,
     /// Чёрно-белый скан: всё темнее порога становится чёрным.
     pub threshold: Option<u8>,
     pub seed: u64,
@@ -46,7 +48,7 @@ impl Rng {
 pub fn degrade(src: &Gray, d: &Degrade) -> Gray {
     let mut img = src.clone();
     if d.skew_deg != 0.0 {
-        img = rotate(&img, d.skew_deg);
+        img = glyph_ocr::raster::rotate(&img, d.skew_deg);
     }
     if d.blur > 0.0 {
         img = blur(&img, d.blur);
@@ -57,6 +59,9 @@ pub fn degrade(src: &Gray, d: &Degrade) -> Gray {
         for x in 0..img.width {
             let i = (y * img.width + x) as usize;
             let mut v = img.px[i] as f32;
+            if d.contrast > 0.0 && d.contrast != 1.0 {
+                v = 255.0 - (255.0 - v) * d.contrast;
+            }
             if d.shadow > 0.0 {
                 let k = (x as f32 / w + y as f32 / h) / 2.0;
                 v *= 1.0 - d.shadow * k;
@@ -79,38 +84,6 @@ pub fn degrade(src: &Gray, d: &Degrade) -> Gray {
         }
     }
     img
-}
-
-/// Поворот вокруг центра с билинейной интерполяцией, поля белые.
-fn rotate(src: &Gray, deg: f32) -> Gray {
-    let (s, c) = deg.to_radians().sin_cos();
-    let (cx, cy) = (src.width as f32 / 2.0, src.height as f32 / 2.0);
-    let mut out = Gray::white(src.width, src.height);
-    for y in 0..src.height {
-        for x in 0..src.width {
-            // Обратное преобразование: откуда в исходнике взять пиксель.
-            let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
-            let sx = c * dx - s * dy + cx - 0.5;
-            let sy = s * dx + c * dy + cy - 0.5;
-            out.px[(y * src.width + x) as usize] = sample(src, sx, sy);
-        }
-    }
-    out
-}
-
-fn sample(src: &Gray, x: f32, y: f32) -> u8 {
-    let (x0, y0) = (x.floor(), y.floor());
-    let (fx, fy) = (x - x0, y - y0);
-    let at = |xi: f32, yi: f32| -> f32 {
-        if xi < 0.0 || yi < 0.0 || xi >= src.width as f32 || yi >= src.height as f32 {
-            255.0
-        } else {
-            src.get(xi as u32, yi as u32) as f32
-        }
-    };
-    let top = at(x0, y0) * (1.0 - fx) + at(x0 + 1.0, y0) * fx;
-    let bot = at(x0, y0 + 1.0) * (1.0 - fx) + at(x0 + 1.0, y0 + 1.0) * fx;
-    (top * (1.0 - fy) + bot * fy).round() as u8
 }
 
 /// Гауссово размытие: два прохода одномерным ядром.

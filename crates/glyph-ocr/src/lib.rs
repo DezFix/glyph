@@ -3,7 +3,12 @@
 //! Распознавание без нейросетей и обученных моделей: свой движок на
 //! эталонах букв, которые программа рисует из шрифтов, и словарях.
 
+pub mod binarize;
+pub mod components;
 mod layout;
+pub mod prep;
+pub mod raster;
+pub mod skew;
 
 use glyph_core::{Block, Error, Rect, Result, Word};
 

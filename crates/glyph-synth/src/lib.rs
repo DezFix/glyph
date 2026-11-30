@@ -16,49 +16,7 @@ use glyph_fonts::Face;
 pub use degrade::{degrade, Degrade};
 pub use metrics::{cer, normalize, wer};
 
-/// Полутоновая картинка: 0 — чёрный, 255 — белый, строки подряд.
-#[derive(Clone, PartialEq)]
-pub struct Gray {
-    pub width: u32,
-    pub height: u32,
-    pub px: Vec<u8>,
-}
-
-impl Gray {
-    pub fn white(width: u32, height: u32) -> Self {
-        Self {
-            width,
-            height,
-            px: vec![255; (width * height) as usize],
-        }
-    }
-
-    pub fn get(&self, x: u32, y: u32) -> u8 {
-        self.px[(y * self.width + x) as usize]
-    }
-
-    /// RGB-картинка для движка распознавания.
-    pub fn to_image(&self) -> glyph_core::Image {
-        glyph_core::Image {
-            width: self.width,
-            height: self.height,
-            rgb: self.px.iter().flat_map(|&v| [v, v, v]).collect(),
-        }
-    }
-
-    pub fn save_png(&self, path: &std::path::Path) -> std::io::Result<()> {
-        image::GrayImage::from_raw(self.width, self.height, self.px.clone())
-            .expect("размер совпадает")
-            .save(path)
-            .map_err(std::io::Error::other)
-    }
-}
-
-impl std::fmt::Debug for Gray {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Gray({}×{})", self.width, self.height)
-    }
-}
+pub use glyph_ocr::raster::Gray;
 
 /// Что и как рисовать.
 #[derive(Debug, Clone)]

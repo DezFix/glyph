@@ -19,6 +19,9 @@ struct Args {
     /// Только первое условие (чистый скан)
     #[arg(long)]
     quick: bool,
+    /// Замерить подготовку скана (бинаризация, наклон, чистка) вместо распознавания
+    #[arg(long)]
+    prep: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -28,6 +31,9 @@ fn main() -> anyhow::Result<()> {
         conds.truncate(1);
     }
     let langs: Vec<&str> = args.lang.iter().map(String::as_str).collect();
+    if args.prep {
+        return prep(&conds, &langs, args.save.as_deref());
+    }
     let engine = glyph_ocr::default_engine();
     println!("движок: {}", engine.name());
     let rows = bench::run(engine.as_ref(), &conds, &langs, args.save.as_deref())?;
@@ -57,6 +63,41 @@ fn main() -> anyhow::Result<()> {
         "",
         rows.iter().map(|r| r.cer).sum::<f64>() / n * 100.0,
         rows.iter().map(|r| r.wer).sum::<f64>() / n * 100.0
+    );
+    Ok(())
+}
+
+fn prep(
+    conds: &[bench::Condition],
+    langs: &[&str],
+    save: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    let rows = bench::run_prep(conds, langs, save)?;
+    println!(
+        "{:<30} {:>4} {:>7} {:>7} {:>13} {:>6} {:>6} {:>7}",
+        "условие", "язык", "F", "F Оцу", "наклон/найден", "шум", "сор", "время"
+    );
+    for r in &rows {
+        println!(
+            "{:<30} {:>4} {:>6.1}% {:>6.1}% {:>6.2}/{:<6.2} {:>6.1} {:>6} {:>5.0}мс",
+            r.condition,
+            r.lang,
+            r.f * 100.0,
+            r.f_otsu * 100.0,
+            r.skew_true,
+            r.skew_found,
+            r.noise,
+            r.specks,
+            r.time.as_secs_f64() * 1000.0
+        );
+    }
+    let n = rows.len().max(1) as f64;
+    println!(
+        "{:<30} {:>4} {:>6.1}% {:>6.1}%",
+        "среднее",
+        "",
+        rows.iter().map(|r| r.f).sum::<f64>() / n * 100.0,
+        rows.iter().map(|r| r.f_otsu).sum::<f64>() / n * 100.0
     );
     Ok(())
 }

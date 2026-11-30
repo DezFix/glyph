@@ -52,7 +52,7 @@ cargo test
 cargo build --release -p glyph-cli -p glyph-app
 ```
 
-Замер распознавания на страницах с известным текстом (чистый скан, 200 dpi, наклон, размытие, шум, ч/б, «фото»): `cargo run --release -p glyph-synth --bin glyph-bench`. Флаги: `--lang ru,uk`, `--quick`, `--save папка` (картинки и правильный текст).
+Замер распознавания на страницах с известным текстом (чистый скан, 200 dpi, наклон, размытие, шум, бледная печать, ч/б, «фото»): `cargo run --release -p glyph-synth --bin glyph-bench`. Флаги: `--lang ru,uk`, `--quick`, `--save папка` (картинки и правильный текст), `--prep` — замер только подготовки скана (бинаризация, наклон, чистка сора) по F-мере маски чернил.
 
 Снимок окна без рук (проверка интерфейса): `GLYPH_SHOT=out.png glyph-app файл.pdf`, дополнительно `GLYPH_SHOT_LANG=uk`, `GLYPH_SHOT_PAGE=25`, `GLYPH_SHOT_ZOOM=150`.
 
