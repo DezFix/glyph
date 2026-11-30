@@ -41,6 +41,9 @@ pub struct Features {
 /// Вес отличий пропорций и положения против растра.
 const W_ASPECT: f32 = 0.08;
 const W_POS: f32 = 0.6;
+/// Насколько (доли x-высоты) кандидат должен уйти ниже знака, стоящего
+/// на строке, чтобы им не быть.
+const SITS_BELOW: f32 = 0.06;
 
 impl Features {
     /// Признаки из маски `ink(x, y)` размером `w`×`h`, где (0, 0) —
@@ -179,6 +182,9 @@ struct Template {
     ch: u16,
     /// Номер начертания в [`FACES`].
     face: u8,
+    /// Знак, стоящий на строке («.», «:», «!»): не спускается под неё.
+    /// (Запятая, «;» и скобки спускаются и сюда не входят.)
+    sits: bool,
     feat: Features,
 }
 
@@ -240,6 +246,7 @@ impl Templates {
                         items.push(Template {
                             ch: ci as u16,
                             face: fi as u8,
+                            sits: !c.is_alphanumeric() && feat.bottom > -0.1,
                             feat,
                         });
                     }
@@ -261,6 +268,9 @@ impl Templates {
             .iter()
             .enumerate()
             .filter(|(_, t)| faces.is_none_or(|m| m[t.face as usize]))
+            // Размытая запятая похожа на точку растром, но спускается под
+            // строку; знак, стоящий на строке, так не может.
+            .filter(|(_, t)| !(t.sits && f.bottom < t.feat.bottom - SITS_BELOW))
             .map(|(i, t)| (f.geo(&t.feat) + f.coarse_dist(&t.feat), i as u32))
             .collect();
         order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));

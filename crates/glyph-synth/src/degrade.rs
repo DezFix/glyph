@@ -19,6 +19,13 @@ pub struct Degrade {
     pub contrast: f32,
     /// Чёрно-белый скан: всё темнее порога становится чёрным.
     pub threshold: Option<u8>,
+    /// Снимок листа на столе: поле фона вокруг листа (доля размера листа,
+    /// 0 — без фона).
+    pub margin: f32,
+    /// Яркость фона (стол) при `margin > 0`.
+    pub background: u8,
+    /// Перспектива: углы листа сдвинуты случайно до этой доли его размера.
+    pub perspective: f32,
     pub seed: u64,
 }
 
@@ -50,10 +57,13 @@ pub fn degrade(src: &Gray, d: &Degrade) -> Gray {
     if d.skew_deg != 0.0 {
         img = glyph_ocr::raster::rotate(&img, d.skew_deg);
     }
+    let mut rng = Rng(d.seed);
+    if d.margin > 0.0 {
+        img = photograph(&img, d, &mut rng);
+    }
     if d.blur > 0.0 {
         img = blur(&img, d.blur);
     }
-    let mut rng = Rng(d.seed);
     let (w, h) = (img.width as f32, img.height as f32);
     for y in 0..img.height {
         for x in 0..img.width {
@@ -84,6 +94,38 @@ pub fn degrade(src: &Gray, d: &Degrade) -> Gray {
         }
     }
     img
+}
+
+/// Положить лист на стол и снять с перспективой: холст больше листа на
+/// `margin` с каждой стороны, углы листа сдвинуты до `perspective`.
+fn photograph(page: &Gray, d: &Degrade, rng: &mut Rng) -> Gray {
+    use glyph_ocr::page::{homography, warp, Quad};
+    let (w, h) = (page.width as f32, page.height as f32);
+    let (mx, my) = (w * d.margin, h * d.margin);
+    let (cw, ch) = ((w + 2.0 * mx) as u32, (h + 2.0 * my) as u32);
+    let mut jitter = |v: f32| (rng.unit() * 2.0 - 1.0) * d.perspective * v;
+    let corners: Quad = [
+        (mx + jitter(w), my + jitter(h)),
+        (mx + w + jitter(w), my + jitter(h)),
+        (mx + w + jitter(w), my + h + jitter(h)),
+        (mx + jitter(w), my + h + jitter(h)),
+    ];
+    let rect: Quad = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)];
+    let to_page = homography(&corners, &rect).expect("углы листа не вырождены");
+    let mut out = warp(page, &to_page, cw, ch, d.background);
+    // Фактура стола: крупные пятна, чтобы фон не был ровным.
+    for y in 0..ch {
+        for x in 0..cw {
+            let i = (y * cw + x) as usize;
+            let (sx, sy) = glyph_ocr::page::apply(&to_page, x as f64 + 0.5, y as f64 + 0.5);
+            let outside = sx < 0.0 || sy < 0.0 || sx > w as f64 || sy > h as f64;
+            if outside {
+                let t = ((x as f32 / 37.0).sin() * (y as f32 / 23.0).cos() * 12.0) as i32;
+                out.px[i] = (d.background as i32 + t).clamp(0, 255) as u8;
+            }
+        }
+    }
+    out
 }
 
 /// Гауссово размытие: два прохода одномерным ядром.

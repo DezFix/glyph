@@ -9,6 +9,7 @@ pub mod components;
 pub mod dict;
 mod engine;
 mod layout;
+pub mod page;
 pub mod prep;
 pub mod raster;
 pub mod segment;

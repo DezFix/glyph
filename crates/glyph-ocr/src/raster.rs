@@ -130,16 +130,27 @@ pub fn rotate(src: &Gray, deg: f32) -> Gray {
     let (s, c) = deg.to_radians().sin_cos();
     let (cx, cy) = (src.width as f32 / 2.0, src.height as f32 / 2.0);
     let mut out = Gray::white(src.width, src.height);
-    for y in 0..src.height {
-        let dy = y as f32 + 0.5 - cy;
-        for x in 0..src.width {
-            // Обратное преобразование: откуда в исходнике взять пиксель.
-            let dx = x as f32 + 0.5 - cx;
-            let sx = c * dx + s * dy + cx - 0.5;
-            let sy = -s * dx + c * dy + cy - 0.5;
-            out.px[(y * src.width + x) as usize] = sample(src, sx, sy);
+    let w = src.width as usize;
+    // Строки независимы — на всех ядрах.
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let rows_per = (src.height as usize).div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        for (chunk, rows) in out.px.chunks_mut(rows_per * w).enumerate() {
+            scope.spawn(move || {
+                for (ry, row) in rows.chunks_mut(w).enumerate() {
+                    let y = chunk * rows_per + ry;
+                    let dy = y as f32 + 0.5 - cy;
+                    for (x, px) in row.iter_mut().enumerate() {
+                        // Обратное преобразование: откуда в исходнике взять пиксель.
+                        let dx = x as f32 + 0.5 - cx;
+                        let sx = c * dx + s * dy + cx - 0.5;
+                        let sy = -s * dx + c * dy + cy - 0.5;
+                        *px = sample(src, sx, sy);
+                    }
+                }
+            });
         }
-    }
+    });
     out
 }
 
@@ -156,6 +167,64 @@ fn sample(src: &Gray, x: f32, y: f32) -> u8 {
     let top = at(x0, y0) * (1.0 - fx) + at(x0 + 1.0, y0) * fx;
     let bot = at(x0, y0 + 1.0) * (1.0 - fx) + at(x0 + 1.0, y0 + 1.0) * fx;
     (top * (1.0 - fy) + bot * fy).round() as u8
+}
+
+/// Увеличить вдвое (билинейно, целочисленно: веса 3/4 и 1/4). Мелкий
+/// текст после увеличения бинаризуется точнее: хвост запятой и засечки
+/// не тонут в пикселе.
+pub fn upscale2(src: &Gray) -> Gray {
+    let (w, h) = (src.width as usize, src.height as usize);
+    // По горизонтали: каждый пиксель даёт два, ближе к своему соседу.
+    let mut wide = vec![0u16; 2 * w * h];
+    for y in 0..h {
+        let row = &src.px[y * w..(y + 1) * w];
+        let out = &mut wide[y * 2 * w..(y + 1) * 2 * w];
+        for x in 0..w {
+            let c = row[x] as u16 * 3;
+            let l = row[x.saturating_sub(1)] as u16;
+            let r = row[(x + 1).min(w - 1)] as u16;
+            out[2 * x] = c + l; // ×4
+            out[2 * x + 1] = c + r;
+        }
+    }
+    // По вертикали.
+    let (ow, oh) = (2 * w, 2 * h);
+    let mut out = Gray::white(ow as u32, oh as u32);
+    for y in 0..h {
+        let (up, down) = (y.saturating_sub(1), (y + 1).min(h - 1));
+        let (c, u, d) = (
+            &wide[y * ow..(y + 1) * ow],
+            &wide[up * ow..(up + 1) * ow],
+            &wide[down * ow..(down + 1) * ow],
+        );
+        for x in 0..ow {
+            let cc = c[x] as u32 * 3;
+            out.px[2 * y * ow + x] = ((cc + u[x] as u32 + 8) / 16) as u8;
+            out.px[(2 * y + 1) * ow + x] = ((cc + d[x] as u32 + 8) / 16) as u8;
+        }
+    }
+    out
+}
+
+impl Bitmap {
+    /// Уменьшить в `k` раз: пиксель — чернила, если чернил больше
+    /// половины в его квадрате `k`×`k` (для сравнения с исходной маской).
+    pub fn downscale(&self, k: u32) -> Bitmap {
+        let (w, h) = (self.width / k, self.height / k);
+        let mut out = Bitmap::empty(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let mut n = 0;
+                for dy in 0..k {
+                    for dx in 0..k {
+                        n += self.px[((y * k + dy) * self.width + x * k + dx) as usize] as u32;
+                    }
+                }
+                out.px[(y * w + x) as usize] = u8::from(n * 2 > k * k);
+            }
+        }
+        out
+    }
 }
 
 /// Медианный фильтр 3×3: убирает точечный шум, не размывая края букв.
@@ -194,6 +263,19 @@ mod tests {
         assert_eq!((i % 21, i / 21), (10, 16));
         let back = rotate(&r, -90.0);
         assert!(back.get(16, 10) < 50);
+    }
+
+    #[test]
+    fn upscale2_doubles_and_interpolates() {
+        let mut g = Gray::white(4, 2);
+        g.px[1] = 0; // чёрный пиксель (1, 0)
+        let u = upscale2(&g);
+        assert_eq!((u.width, u.height), (8, 4));
+        // Над чёрным пикселем темнее всего, рядом — светлее, вдали — белое.
+        assert!(u.get(2, 0) < 80 && u.get(3, 0) < 80);
+        assert!(u.get(1, 0) > u.get(2, 0));
+        assert_eq!(u.get(7, 3), 255);
+        assert_eq!(Bitmap::threshold(&u, 128).downscale(2).px[1], 1);
     }
 
     #[test]

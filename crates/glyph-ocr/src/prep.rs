@@ -1,18 +1,22 @@
-//! Подготовка скана к распознаванию: полутон → (медианный фильтр при
-//! шуме) → растяжка контраста → бинаризация Sauvola → выравнивание
-//! наклона → чистка сора.
+//! Подготовка скана к распознаванию: полутон → (снимок: найти лист и
+//! выпрямить перспективу) → (медианный фильтр при
+//! шуме) → растяжка контраста → бинаризация Sauvola → (увеличение вдвое,
+//! если текст мелкий в пикселях) → выравнивание наклона → чистка сора.
 
 use glyph_core::Image;
 
 use crate::binarize::{noise_level, sauvola, stretch, Sauvola};
-use crate::components::despeckle;
-use crate::raster::{median3, rotate, Bitmap, Gray};
+use crate::components::{despeckle, label, text_height};
+use crate::raster::{median3, rotate, upscale2, Bitmap, Gray};
 use crate::skew;
 
 /// При каком шуме фона (σ яркости) включать медианный фильтр.
 const NOISY: f32 = 6.0;
 /// Наклоны меньше этого не исправляются: поворот слегка размывает.
 const MIN_SKEW: f32 = 0.05;
+/// Текст ниже этой высоты (пиксели) увеличивается вдвое: на 200 dpi
+/// и в снимках буквы 15–20 px, хвосты запятых и засечки теряются.
+const UPSCALE_BELOW: f32 = 22.0;
 
 #[derive(Debug, Clone)]
 pub struct Prepared {
@@ -22,6 +26,12 @@ pub struct Prepared {
     pub ink: Bitmap,
     /// Найденный наклон, градусы (страница повёрнута на минус этот угол).
     pub skew: f32,
+    /// Лист на снимке (углы в пикселях исходной картинки), если картинка
+    /// была снимком и лист выпрямлен; дальше всё в координатах листа.
+    pub page: Option<crate::page::Quad>,
+    /// Во сколько раз страница увеличена (1 или 2): координаты в `gray`
+    /// и `ink` делятся на него, чтобы попасть в исходную картинку.
+    pub scale: u32,
     /// Шум фона до обработки.
     pub noise: f32,
     /// Сколько пятен сора убрано.
@@ -30,25 +40,47 @@ pub struct Prepared {
 
 pub fn prepare(img: &Image) -> Prepared {
     let mut gray = Gray::from_image(img);
+    let mut page = None;
+    if let Some(q) = crate::page::find_page(&gray) {
+        if let Some(flat) = crate::page::rectify(&gray, &q) {
+            gray = flat;
+            page = Some(q);
+        }
+    }
     let noise = noise_level(&gray);
     if noise > NOISY {
         gray = median3(&gray);
     }
     gray = stretch(&gray);
-    let params = Sauvola::for_size(gray.width, gray.height);
-    let mut ink = sauvola(&gray, params);
+    // Наклон и высота текста — в исходном разрешении (дёшево), потом
+    // при мелком тексте увеличение, поворот и одна бинаризация.
+    let mut ink = sauvola(&gray, Sauvola::for_size(gray.width, gray.height));
+    let th = text_height(&label(&ink).comps);
     let found = skew::estimate(&ink);
+    let mut changed = false;
+    let mut scale = 1;
+    if th > 0.0 && th < UPSCALE_BELOW {
+        scale = 2;
+        gray = upscale2(&gray);
+        changed = true;
+    }
+    // Поворот — после увеличения: так буквы размываются меньше.
     let mut angle = 0.0;
     if found.angle.abs() >= MIN_SKEW && found.confidence > 1.2 {
         angle = found.angle;
         gray = rotate(&gray, -angle);
-        ink = sauvola(&gray, params);
+        changed = true;
+    }
+    if changed {
+        ink = sauvola(&gray, Sauvola::for_size(gray.width, gray.height));
     }
     let specks = despeckle(&mut ink);
     Prepared {
         gray,
         ink,
         skew: angle,
+        page,
+        scale,
         noise,
         specks,
     }

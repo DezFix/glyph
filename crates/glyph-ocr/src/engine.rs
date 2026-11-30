@@ -43,10 +43,13 @@ struct GlyphGuess {
     choices: Vec<Choice>,
 }
 
-struct WordGuess {
+struct WordGuess<'a> {
     bbox: Bbox,
-    /// x-высота строки.
+    /// x-высота и базовая линия строки.
     xh: f32,
+    baseline: f32,
+    /// Слово разрезания, из которого прочитано (для перечитывания).
+    src: &'a crate::segment::Word,
     glyphs: Vec<GlyphGuess>,
 }
 
@@ -413,6 +416,10 @@ const PER_CHAR: f32 = 0.01;
 /// Узкие кандидаты (палочки) тоже подозрительные: «ы» на размытой
 /// странице распадается на «ь» и палочку, которая похожа на «l» и «!».
 const NARROW: f32 = 0.3;
+/// При перечитывании не-словарного слова разрезы пробуются у всех
+/// кандидатов шире этого (доли x-высоты): уверенно узнанная «х» может
+/// оказаться слипшимися «ос».
+const WIDE: f32 = 0.6;
 /// Склейка соседних букв не шире этого (доли x-высоты).
 const MAX_JOIN_W: f32 = 2.0;
 /// Самый длинный кусок перебора, в атомах.
@@ -435,6 +442,7 @@ fn read_word(
     baseline: f32,
     xh: f32,
     t: &Templates,
+    force: bool,
 ) -> Vec<GlyphGuess> {
     let gs = &w.glyphs;
     let whole: Vec<Option<GlyphGuess>> = gs
@@ -451,6 +459,7 @@ fn read_word(
         .map(|(g, glyph)| {
             g.as_ref().is_none_or(|g| g.choices[0].dist > SUSPECT)
                 || (glyph.bbox.width() as f32) < NARROW * xh
+                || (force && (glyph.bbox.width() as f32) >= WIDE * xh)
         })
         .collect();
     if !suspect.iter().any(|&s| s) {
@@ -464,6 +473,11 @@ fn read_word(
         } else {
             Vec::new()
         };
+        // Перечитывание: у широкой буквы без мест разреза (толстая
+        // перемычка на размытом снимке) — самый тонкий столбец середины.
+        if force && cuts.is_empty() && (g.bbox.width() as f32) >= WIDE * xh {
+            cuts.extend(thinnest_column(labels, g));
+        }
         cuts.sort_unstable();
         let mut x0 = g.bbox.x0;
         for c in cuts {
@@ -593,23 +607,70 @@ fn page_langs(
 /// Наибольший промежуток внутри числа, доли x-высоты.
 const NUMBER_GAP: f32 = 0.5;
 
-/// Продолжает ли `b` число, на котором кончается `a`: «0,» + «1», «20» + «19».
-fn joins_number(a: &str, b: &str) -> bool {
+/// Продолжает ли `b` слово `a` через узкий промежуток: число («0,» +
+/// «1», «20» + «19»), знак после слова («1» + «.»), апостроф
+/// («п» + «’ятдесят»), дефис в номере («235-» + «17»).
+fn joins(a: &str, b: &str) -> bool {
     let mut tail = a.chars().rev();
-    let ends = match tail.next() {
+    let last = tail.next();
+    let first = b.chars().next();
+    let number = match last {
         Some(c) if c.is_ascii_digit() => true,
         Some(',' | '.') => tail.next().is_some_and(|c| c.is_ascii_digit()),
         _ => false,
-    };
-    ends && b.chars().next().is_some_and(|c| c.is_ascii_digit())
+    } && first.is_some_and(|c| c.is_ascii_digit());
+    let closing = !b.is_empty()
+        && b.chars().all(|c| ".,;:!?)»".contains(c))
+        && last.is_some_and(char::is_alphanumeric);
+    let apostrophe = matches!(first, Some('’' | '\'')) && last.is_some_and(char::is_alphabetic);
+    let dash = last == Some('-')
+        && a.chars().rev().nth(1).is_some_and(|c| c.is_ascii_digit())
+        && first.is_some_and(|c| c.is_ascii_digit());
+    number || closing || apostrophe || dash
 }
 
-fn rect(b: Bbox) -> Rect {
+/// Столбец с наименьшим количеством чернил буквы в средней части
+/// (30–70 % ширины).
+fn thinnest_column(labels: &crate::components::Labels, g: &crate::segment::Glyph) -> Option<u32> {
+    let b = g.bbox;
+    let ids: Vec<u32> = g.comps.iter().map(|&c| c as u32 + 1).collect();
+    let (from, to) = (b.x0 + b.width() * 3 / 10, b.x0 + b.width() * 7 / 10);
+    (from..=to.min(b.x1 - 1)).min_by_key(|&x| {
+        (b.y0..=b.y1)
+            .filter(|&y| ids.contains(&labels.labels[(y * labels.width + x) as usize]))
+            .count()
+    })
+}
+
+/// Прочитать все слова строки.
+fn read_line<'a>(
+    labels: &crate::components::Labels,
+    l: &'a crate::segment::TextLine,
+    templates: &Templates,
+) -> (Bbox, Vec<WordGuess<'a>>) {
+    let words = l
+        .words
+        .iter()
+        .map(|w| WordGuess {
+            bbox: w.bbox,
+            xh: l.x_height,
+            baseline: l.baseline,
+            src: w,
+            glyphs: read_word(labels, w, l.baseline, l.x_height, templates, false),
+        })
+        .filter(|w| !w.glyphs.is_empty())
+        .collect();
+    (l.bbox, words)
+}
+
+/// Рамка в пикселях исходной картинки (страница могла быть увеличена).
+fn rect(b: Bbox, scale: u32) -> Rect {
+    let k = scale as f32;
     Rect {
-        x: b.x0 as f32,
-        y: b.y0 as f32,
-        w: b.width() as f32,
-        h: b.height() as f32,
+        x: b.x0 as f32 / k,
+        y: b.y0 as f32 / k,
+        w: b.width() as f32 / k,
+        h: b.height() as f32 / k,
     }
 }
 
@@ -625,27 +686,21 @@ impl OcrEngine for TemplateEngine {
 
         // Сначала все буквы, потом письменность: короткие слова («с», «о»)
         // берут её у строки, строки без своей — у страницы.
-        let read_line = |l: &crate::segment::TextLine| {
-            let words: Vec<WordGuess> = l
-                .words
-                .iter()
-                .map(|w| WordGuess {
-                    bbox: w.bbox,
-                    xh: l.x_height,
-                    glyphs: read_word(&seg.labels, w, l.baseline, l.x_height, templates),
-                })
-                .filter(|w| !w.glyphs.is_empty())
-                .collect();
-            (l.bbox, words)
-        };
         // Строки независимы — читаются на всех ядрах.
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
         let chunk = seg.lines.len().div_ceil(threads).max(1);
+        let labels = &seg.labels;
         let lines: Vec<(Bbox, Vec<WordGuess>)> = std::thread::scope(|s| {
             let jobs: Vec<_> = seg
                 .lines
                 .chunks(chunk)
-                .map(|part| s.spawn(move || part.iter().map(read_line).collect::<Vec<_>>()))
+                .map(|part| {
+                    s.spawn(move || {
+                        part.iter()
+                            .map(|l| read_line(labels, l, templates))
+                            .collect::<Vec<_>>()
+                    })
+                })
                 .collect();
             jobs.into_iter()
                 .flat_map(|j| j.join().expect("поток распознавания"))
@@ -682,15 +737,35 @@ impl OcrEngine for TemplateEngine {
                 let mut words: Vec<Word> = Vec::new();
                 let mut prev: Option<&WordGuess> = None;
                 for w in &ws {
-                    let (text, confidence) = decode_word(w, line_script, speller.as_ref());
-                    // Число, разорванное узким промежутком: «0,1», «2019»
-                    // (у «1» широкие поля, промежуток похож на пробел).
+                    let (mut text, mut confidence) = decode_word(w, line_script, speller.as_ref());
+                    // Не слово — перечитать с разрезами всех широких букв.
+                    if let Some(sp) = speller.as_ref() {
+                        if text.chars().any(char::is_alphabetic) && !sp.is_word_text(&text) {
+                            let again = WordGuess {
+                                glyphs: read_word(
+                                    &seg.labels,
+                                    w.src,
+                                    w.baseline,
+                                    w.xh,
+                                    templates,
+                                    true,
+                                ),
+                                ..*w
+                            };
+                            let (t2, c2) = decode_word(&again, line_script, Some(sp));
+                            if sp.is_word_text(&t2) {
+                                (text, confidence) = (t2, c2);
+                            }
+                        }
+                    }
+                    // Слово, разорванное узким промежутком: «0,1», «2019»
+                    // (у «1» широкие поля), «1 .», «п ’ятдесят», «235- 17».
                     if let (Some(p), Some(last)) = (prev, words.last_mut()) {
                         let gap = w.bbox.x0 as f32 - p.bbox.x1 as f32 - 1.0;
-                        if gap < NUMBER_GAP * w.xh && joins_number(&last.text, &text) {
+                        if gap < NUMBER_GAP * w.xh && joins(&last.text, &text) {
                             last.text.push_str(&text);
                             last.confidence = last.confidence.min(confidence);
-                            last.bbox = Some(rect(p.bbox.union(w.bbox)));
+                            last.bbox = Some(rect(p.bbox.union(w.bbox), prepared.scale));
                             prev = Some(w);
                             continue;
                         }
@@ -698,7 +773,7 @@ impl OcrEngine for TemplateEngine {
                     words.push(Word {
                         text,
                         confidence,
-                        bbox: Some(rect(w.bbox)),
+                        bbox: Some(rect(w.bbox, prepared.scale)),
                     });
                     prev = Some(w);
                 }
@@ -709,7 +784,7 @@ impl OcrEngine for TemplateEngine {
                     .join(" ");
                 let confidence =
                     words.iter().map(|w| w.confidence).sum::<f32>() / words.len() as f32;
-                let r = rect(bbox);
+                let r = rect(bbox, prepared.scale);
                 Line {
                     text,
                     confidence,

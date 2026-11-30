@@ -71,18 +71,44 @@ impl Sauvola {
 }
 
 pub fn sauvola(g: &Gray, p: Sauvola) -> Bitmap {
-    let (mean, dev) = local_stats(g, p.window);
+    let (w, h) = (g.width as usize, g.height as usize);
+    let (sum, sq) = integrals(g);
+    let stride = w + 1;
+    let half = (p.window / 2) as usize;
     let mut out = Bitmap::empty(g.width, g.height);
-    for i in 0..g.px.len() {
-        let t = mean[i] * (1.0 + p.k * (dev[i] / p.r - 1.0));
-        out.px[i] = u8::from((g.px[i] as f32) < t);
-    }
+    // Порог в каждой точке — по среднему и разбросу яркости в окне
+    // (интегральные изображения); строки независимы, считаются на всех ядрах.
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let rows_per = h.div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        for (chunk, rows) in out.px.chunks_mut(rows_per * w).enumerate() {
+            let (sum, sq) = (&sum, &sq);
+            s.spawn(move || {
+                for (ry, row) in rows.chunks_mut(w).enumerate() {
+                    let y = chunk * rows_per + ry;
+                    let (y0, y1) = (y.saturating_sub(half), (y + half + 1).min(h));
+                    for (x, px) in row.iter_mut().enumerate() {
+                        let (x0, x1) = (x.saturating_sub(half), (x + half + 1).min(w));
+                        let n = ((x1 - x0) * (y1 - y0)) as f64;
+                        let box_sum = |t: &[u64]| {
+                            (t[y1 * stride + x1] + t[y0 * stride + x0]) as f64
+                                - (t[y0 * stride + x1] + t[y1 * stride + x0]) as f64
+                        };
+                        let m = box_sum(sum) / n;
+                        let dev = (box_sum(sq) / n - m * m).max(0.0).sqrt();
+                        let t = m * (1.0 + p.k as f64 * (dev / p.r as f64 - 1.0));
+                        *px = u8::from((g.px[y * w + x] as f64) < t);
+                    }
+                }
+            });
+        }
+    });
     out
 }
 
-/// Локальные среднее и разброс яркости в окне вокруг каждого пикселя
-/// (через интегральные изображения).
-fn local_stats(g: &Gray, window: u32) -> (Vec<f32>, Vec<f32>) {
+/// Интегральные изображения яркости и её квадрата (с нулевой первой
+/// строкой и столбцом).
+fn integrals(g: &Gray) -> (Vec<u64>, Vec<u64>) {
     let (w, h) = (g.width as usize, g.height as usize);
     let stride = w + 1;
     let mut sum = vec![0u64; stride * (h + 1)];
@@ -97,25 +123,7 @@ fn local_stats(g: &Gray, window: u32) -> (Vec<f32>, Vec<f32>) {
             sq[(y + 1) * stride + x + 1] = sq[y * stride + x + 1] + rq;
         }
     }
-    let half = (window / 2) as usize;
-    let mut mean = vec![0f32; w * h];
-    let mut dev = vec![0f32; w * h];
-    for y in 0..h {
-        let (y0, y1) = (y.saturating_sub(half), (y + half + 1).min(h));
-        for x in 0..w {
-            let (x0, x1) = (x.saturating_sub(half), (x + half + 1).min(w));
-            let n = ((x1 - x0) * (y1 - y0)) as f64;
-            let box_sum = |t: &[u64]| {
-                (t[y1 * stride + x1] + t[y0 * stride + x0]) as f64
-                    - (t[y0 * stride + x1] + t[y1 * stride + x0]) as f64
-            };
-            let m = box_sum(&sum) / n;
-            let var = (box_sum(&sq) / n - m * m).max(0.0);
-            mean[y * w + x] = m as f32;
-            dev[y * w + x] = var.sqrt() as f32;
-        }
-    }
-    (mean, dev)
+    (sum, sq)
 }
 
 /// Растянуть контраст: самый тёмный тон страницы становится чёрным,

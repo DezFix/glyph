@@ -103,6 +103,35 @@ pub fn conditions() -> Vec<Condition> {
                 ..d()
             },
         },
+        Condition {
+            name: "снимок: лист на столе",
+            spec: spec(Family::Serif, 12.0, 250.0),
+            degrade: Degrade {
+                margin: 0.08,
+                background: 70,
+                perspective: 0.04,
+                blur: 0.8,
+                shadow: 0.3,
+                noise: 8.0,
+                seed: 4,
+                ..d()
+            },
+        },
+        Condition {
+            name: "снимок: сильная перспектива",
+            spec: spec(Family::Sans, 11.0, 220.0),
+            degrade: Degrade {
+                skew_deg: 3.0,
+                margin: 0.1,
+                background: 110,
+                perspective: 0.08,
+                blur: 1.0,
+                shadow: 0.4,
+                noise: 12.0,
+                seed: 5,
+                ..d()
+            },
+        },
     ]
 }
 
@@ -193,7 +222,12 @@ pub fn run_prep(
     use glyph_ocr::raster::Bitmap;
 
     let mut rows = Vec::new();
-    for (ci, c) in conditions.iter().enumerate() {
+    // Снимки с перспективой не сравнить с маской листа пиксель в пиксель.
+    for (ci, c) in conditions
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.degrade.margin == 0.0)
+    {
         for (lang, text) in crate::corpus::ALL {
             if !langs.contains(&lang) {
                 continue;
@@ -213,7 +247,7 @@ pub fn run_prep(
             rows.push(PrepRow {
                 condition: c.name,
                 lang,
-                f: f_measure(&p.ink, &truth),
+                f: f_measure(&p.ink.downscale(p.scale), &truth),
                 f_otsu: f_measure(&Bitmap::threshold(&img, otsu(&img)), &truth),
                 skew_true: c.degrade.skew_deg,
                 skew_found: p.skew,
@@ -383,7 +417,8 @@ pub fn run_seg(
     params: glyph_ocr::segment::Params,
 ) -> Vec<SegRow> {
     let mut rows = Vec::new();
-    for c in conditions {
+    // Снимки с перспективой: рамки букв не совпадут с выпрямленным листом.
+    for c in conditions.iter().filter(|c| c.degrade.margin == 0.0) {
         for (lang, text) in crate::corpus::ALL {
             if !langs.contains(&lang) {
                 continue;
@@ -394,7 +429,16 @@ pub fn run_seg(
             let p = glyph_ocr::prep::prepare(&img.to_image());
             let seg = glyph_ocr::segment::segment(&p.ink, params);
             let time = started.elapsed();
-            let mut row = score_segmentation(&page, &seg);
+            // Рамки букв — в масштабе подготовленной страницы.
+            let mut scaled = page.clone();
+            let k = p.scale as f32;
+            for ch in &mut scaled.chars {
+                ch.bbox.x *= k;
+                ch.bbox.y *= k;
+                ch.bbox.w *= k;
+                ch.bbox.h *= k;
+            }
+            let mut row = score_segmentation(&scaled, &seg);
             row.condition = c.name;
             row.lang = lang;
             row.time = time;
