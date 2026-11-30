@@ -1,10 +1,11 @@
-//! Первый модуль пакета: PDF (с текстом или скан) → DOCX/TXT.
+//! Первый модуль пакета: PDF или изображение → DOCX/TXT.
+//! Страницы с текстовым слоем берутся как есть, сканы идут в OCR.
 
 use std::path::Path;
 
-use glyph_core::{Error, Progress, Result, Tool};
+use glyph_core::{Document, Error, Page, Progress, Result, Tool};
 use glyph_export::Format;
-use glyph_ocr::OcrEngine;
+use glyph_ocr::{Image, OcrEngine};
 
 pub struct Convert {
     pub engine: Box<dyn OcrEngine>,
@@ -18,14 +19,24 @@ impl Default for Convert {
     }
 }
 
-/// Итог конвертации: сколько страниц и какие пришлось бы распознавать.
+/// Итог конвертации.
 #[derive(Debug, Default, PartialEq)]
 pub struct Report {
     pub pages: usize,
-    pub scanned_pages: Vec<usize>,
+    /// Страницы, распознанные через OCR.
+    pub ocr_pages: Vec<usize>,
+    /// Страницы без текста, которые не удалось распознать
+    /// (нет OCR-моделей или формат картинки пока не поддерживается).
+    pub skipped_pages: Vec<usize>,
 }
 
+const IMAGE_EXT: &[&str] = &["png", "jpg", "jpeg", "tif", "tiff"];
+
 impl Convert {
+    fn has_ocr(&self) -> bool {
+        self.engine.name() != "none"
+    }
+
     pub fn convert(
         &self,
         input: &Path,
@@ -40,29 +51,59 @@ impl Convert {
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if ext != "pdf" {
+        let mut report = Report::default();
+
+        let doc = if IMAGE_EXT.contains(&ext.as_str()) {
+            if !self.has_ocr() {
+                return Err(Error::Other(
+                    "для картинок нужны OCR-модели (--models)".into(),
+                ));
+            }
+            let img = Image::load(input)?;
+            progress.step(0, 1, "распознавание");
+            let blocks = self.engine.recognize(&img)?;
+            report.ocr_pages.push(1);
+            Document {
+                source: Some(input.to_owned()),
+                pages: vec![Page {
+                    number: 1,
+                    width: img.width as f32,
+                    height: img.height as f32,
+                    blocks,
+                }],
+            }
+        } else if ext == "pdf" {
+            let mut doc = glyph_pdf::read(input, progress)?;
+            let total = doc.pages.len();
+            for (i, page) in doc.pages.iter_mut().enumerate() {
+                if page.has_text() {
+                    continue;
+                }
+                if !self.has_ocr() {
+                    report.skipped_pages.push(page.number);
+                    continue;
+                }
+                progress.step(i, total, &format!("распознавание стр. {}", page.number));
+                match glyph_pdf::page_scan(input, page.number)? {
+                    Some(img) => {
+                        page.blocks = self.engine.recognize(&Image::from_dynamic(img))?;
+                        report.ocr_pages.push(page.number);
+                    }
+                    None => report.skipped_pages.push(page.number),
+                }
+            }
+            progress.step(total, total, "готово");
+            doc
+        } else {
             return Err(Error::Unsupported(format!(
-                "{} (пока только PDF)",
+                "{} (нужен PDF, PNG, JPG или TIFF)",
                 input.display()
             )));
-        }
+        };
 
-        let doc = glyph_pdf::read(input, progress)?;
-        let scanned_pages: Vec<usize> = doc
-            .pages
-            .iter()
-            .filter(|p| !p.has_text())
-            .map(|p| p.number)
-            .collect();
-        // Сканы пойдут в OCR, когда появится рендер страниц и PP-OCR.
-        // До тех пор такие страницы остаются пустыми, а отчёт их перечисляет.
-        let _ = &self.engine;
-
+        report.pages = doc.pages.len();
         glyph_export::export(&doc, output, format)?;
-        Ok(Report {
-            pages: doc.pages.len(),
-            scanned_pages,
-        })
+        Ok(report)
     }
 }
 
@@ -74,7 +115,7 @@ impl Tool for Convert {
         "OCR и конвертер"
     }
     fn accepts(&self) -> &'static [&'static str] {
-        &["pdf"]
+        &["pdf", "png", "jpg", "jpeg", "tif", "tiff"]
     }
     fn run(&self, input: &Path, output: &Path, progress: &mut dyn Progress) -> Result<()> {
         self.convert(input, output, progress).map(|_| ())

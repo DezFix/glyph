@@ -7,3 +7,5 @@ license.workspace = true
 
 [dependencies]
 glyph-core.workspace = true
+ort.workspace = true
+image.workspace = true

@@ -62,7 +62,8 @@ fn text_pdf_becomes_docx_and_txt() {
         report,
         Report {
             pages: 2,
-            scanned_pages: vec![2]
+            ocr_pages: vec![],
+            skipped_pages: vec![2]
         }
     );
 

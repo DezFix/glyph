@@ -18,7 +18,9 @@ thiserror = "2"
 anyhow = "1"
 lopdf = "0.47"
 docx-rs = "0.4"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
 
 [profile.release]
 lto = true

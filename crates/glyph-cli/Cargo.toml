@@ -12,5 +12,6 @@ path = "src/main.rs"
 [dependencies]
 glyph-core.workspace = true
 glyph-convert.workspace = true
+glyph-ocr.workspace = true
 anyhow.workspace = true
 clap.workspace = true

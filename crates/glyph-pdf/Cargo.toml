@@ -8,3 +8,4 @@ license.workspace = true
 [dependencies]
 glyph-core.workspace = true
 lopdf.workspace = true
+image.workspace = true

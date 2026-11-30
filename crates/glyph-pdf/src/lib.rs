@@ -64,6 +64,68 @@ pub fn paragraphs(text: &str) -> Vec<String> {
     out
 }
 
+/// Картинка скана со страницы: самая большая встроенная картинка.
+/// Работает для типичных сканов (JPEG и несжатые/Flate растры).
+/// CCITT и JBIG2 пока не поддерживаются — для них понадобится рендер PDFium.
+pub fn page_scan(path: &Path, page_number: usize) -> Result<Option<image::DynamicImage>> {
+    let pdf = lopdf::Document::load(path).map_err(|e| Error::Read {
+        path: path.to_owned(),
+        msg: e.to_string(),
+    })?;
+    let Some(&id) = pdf.get_pages().get(&(page_number as u32)) else {
+        return Ok(None);
+    };
+    let mut images = pdf.get_page_images(id).unwrap_or_default();
+    images.sort_by_key(|i| std::cmp::Reverse(i.width * i.height));
+    for img in images {
+        if let Some(d) = decode(&pdf, &img) {
+            return Ok(Some(d));
+        }
+    }
+    Ok(None)
+}
+
+fn decode(pdf: &lopdf::Document, img: &lopdf::xobject::PdfImage) -> Option<image::DynamicImage> {
+    let filters = img.filters.clone().unwrap_or_default();
+    if filters.iter().any(|f| f == "DCTDecode") {
+        return image::load_from_memory_with_format(img.content, image::ImageFormat::Jpeg).ok();
+    }
+    if filters.iter().any(|f| f != "FlateDecode") {
+        return None; // CCITTFaxDecode, JBIG2Decode, JPXDecode...
+    }
+    let stream = pdf.get_object(img.id).ok()?.as_stream().ok()?;
+    let raw = if filters.is_empty() {
+        stream.content.clone()
+    } else {
+        stream.decompressed_content().ok()?
+    };
+    let (w, h) = (img.width as u32, img.height as u32);
+    let bpc = img.bits_per_component.unwrap_or(8);
+    let px = (w * h) as usize;
+    match bpc {
+        8 if raw.len() >= px * 3 => {
+            image::RgbImage::from_raw(w, h, raw[..px * 3].to_vec()).map(Into::into)
+        }
+        8 if raw.len() >= px => {
+            image::GrayImage::from_raw(w, h, raw[..px].to_vec()).map(Into::into)
+        }
+        1 => {
+            let row = w.div_ceil(8) as usize;
+            if raw.len() < row * h as usize {
+                return None;
+            }
+            Some(
+                image::GrayImage::from_fn(w, h, |x, y| {
+                    let bit = raw[y as usize * row + x as usize / 8] >> (7 - x % 8) & 1;
+                    image::Luma([if bit == 1 { 255 } else { 0 }])
+                })
+                .into(),
+            )
+        }
+        _ => None,
+    }
+}
+
 fn media_box(pdf: &lopdf::Document, page: lopdf::ObjectId) -> Option<(f32, f32)> {
     let mut dict = pdf.get_dictionary(page).ok()?;
     // MediaBox может наследоваться от родительского узла Pages.

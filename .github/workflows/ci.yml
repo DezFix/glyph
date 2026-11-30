@@ -35,10 +35,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - run: cargo build --release -p glyph-cli
+      - name: Fetch ONNX Runtime and OCR models
+        run: python scripts/fetch-runtime.py windows
       - name: Package
         shell: pwsh
-        run: Compress-Archive -Path target/release/glyph.exe, README.md -DestinationPath glyph-${{ github.ref_name }}-windows-x64.zip
+        run: |
+          Copy-Item target/release/glyph.exe, README.md dist/
+          Compress-Archive -Path dist/* -DestinationPath glyph-${{ github.ref_name }}-windows-x64.zip
       - uses: softprops/action-gh-release@v2
         with:
           files: glyph-*-windows-x64.zip
