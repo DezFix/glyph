@@ -256,9 +256,9 @@ impl Templates {
         Self { chars, items }
     }
 
-    /// Несколько лучших разных символов, от ближайшего. `faces` —
-    /// какие начертания (индексы в [`FACES`]) учитывать; `None` — все.
-    pub fn classify(&self, f: &Features, top_n: usize, faces: Option<&[bool]>) -> Vec<Choice> {
+    /// Несколько лучших разных символов, от ближайшего. `page` —
+    /// эталоны, собранные с самой страницы (второй проход).
+    pub fn classify(&self, f: &Features, top_n: usize, page: Option<&PageSet>) -> Vec<Choice> {
         // Нижняя граница расстояния по грубому растру (для блока 4×4
         // квадрат разности средних не больше среднего квадрата разности):
         // эталоны перебираются от самых многообещающих, перебор
@@ -267,7 +267,6 @@ impl Templates {
             .items
             .iter()
             .enumerate()
-            .filter(|(_, t)| faces.is_none_or(|m| m[t.face as usize]))
             // Размытая запятая похожа на точку растром, но спускается под
             // строку; знак, стоящий на строке, так не может.
             .filter(|(_, t)| !(t.sits && f.bottom < t.feat.bottom - SITS_BELOW))
@@ -298,6 +297,18 @@ impl Templates {
                 }
             }
         }
+        // Эталоны страницы: тот же шрифт, та же печать и то же размытие —
+        // им доверия больше, чем рисованным из шрифта.
+        for (ch, pf) in page.map_or(&[][..], |p| &p.items[..]) {
+            let ch = *ch as usize;
+            let d = (f.geo(pf) + f.raster_dist(pf)) * PAGE_WEIGHT;
+            if d < best[ch].0 {
+                if best[ch].0.is_infinite() {
+                    seen.push(ch);
+                }
+                best[ch].0 = d;
+            }
+        }
         let mut out: Vec<Choice> = seen
             .into_iter()
             .map(|c| Choice {
@@ -309,6 +320,42 @@ impl Templates {
         out.sort_by(|a, b| a.dist.total_cmp(&b.dist));
         out.truncate(top_n);
         out
+    }
+}
+
+/// Эталоны, собранные с самой страницы: буквы слов, подтверждённых
+/// словарём и узнанных уверенно.
+#[derive(Default)]
+pub struct PageSet {
+    items: Vec<(u16, Features)>,
+}
+
+/// Образцов одного символа не больше этого.
+const PAGE_PER_CHAR: usize = 20;
+/// Расстояние до эталона страницы умножается на это.
+const PAGE_WEIGHT: f32 = 0.8;
+
+impl PageSet {
+    /// Добавить образец символа `c`; `false`, если символа нет в наборе
+    /// или образцов уже достаточно.
+    pub fn add(&mut self, t: &Templates, c: char, f: Features) -> bool {
+        let Some(ci) = t.chars.iter().position(|&x| x == c) else {
+            return false;
+        };
+        let ci = ci as u16;
+        if self.items.iter().filter(|(x, _)| *x == ci).count() >= PAGE_PER_CHAR {
+            return false;
+        }
+        self.items.push((ci, f));
+        true
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
     }
 }
 
@@ -446,6 +493,33 @@ mod tests {
         let xh = f.metrics('x', px).height as f32;
         let feat = Features::of_glyph(&labels, &comps, bbox, baseline, xh);
         Templates::get().classify(&feat, 5, None)
+    }
+
+    #[test]
+    fn page_samples_win_over_font_templates() {
+        // Образец страницы «ж» с признаками «ж» — ближе любого шрифтового.
+        let face = Face::new(Family::Sans, true, false);
+        let got = recognize(face, 'ж', 40.0);
+        assert_eq!(got[0].ch, 'ж');
+        let t = Templates::get();
+        let f = {
+            let fnt = font(face).unwrap();
+            let (m, cov) = fnt.rasterize('ж', 40.0);
+            Features::from_mask(
+                m.width as u32,
+                m.height as u32,
+                |x, y| cov[y as usize * m.width + x as usize] >= 128,
+                20.0,
+                0.0,
+                20.0,
+            )
+        };
+        let mut set = PageSet::default();
+        assert!(set.add(t, 'ж', f.clone()));
+        let with = t.classify(&f, 3, Some(&set));
+        assert_eq!(with[0].ch, 'ж');
+        assert!(with[0].dist < 1e-6, "тот же образец — расстояние 0");
+        assert!(!set.add(t, '☃', f), "символа нет в наборе");
     }
 
     #[test]

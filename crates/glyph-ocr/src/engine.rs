@@ -2,7 +2,7 @@
 
 use glyph_core::{Rect, Result, Word};
 
-use crate::classify::{Choice, Features, Templates};
+use crate::classify::{Choice, Features, PageSet, Templates};
 use crate::dict::{Lang, Lexicon};
 use crate::segment::{segment, Bbox, Params};
 use crate::{Image, Line, LineStyle, OcrEngine};
@@ -41,6 +41,8 @@ fn is_homoglyph(c: char) -> bool {
 /// Распознанная буква: варианты от лучшего.
 struct GlyphGuess {
     choices: Vec<Choice>,
+    /// Признаки куска (образец для эталонов страницы).
+    feat: Features,
     /// Высота чернил, пиксели (для кегля).
     height: f32,
 }
@@ -290,6 +292,14 @@ fn decode_word(
     (text, confidence)
 }
 
+/// Запятая может быть настолько дальше точки, чтобы её выбрал контекст.
+const COMMA_MARGIN: f32 = 0.12;
+
+/// Образец для эталона страницы — буква не дальше этого от шрифтового.
+const SAMPLE_DIST: f32 = 0.08;
+/// Второй проход — если образцов набралось хотя бы столько.
+const MIN_PAGE_SAMPLES: usize = 40;
+
 /// Уверенность словарного слова не ниже этой.
 const DICT_CONFIDENCE: f32 = 0.85;
 
@@ -323,6 +333,10 @@ const REPAIRS: &[(&str, &str)] = &[
     ("cl", "d"),
     ("h", "li"),
     ("m", "rn"),
+    // Размытая «і»: точка отрывается и стоит как у «!».
+    ("!", "і"),
+    ("!", "i"),
+    ("!", "ї"),
 ];
 /// Вариант буквы для перебора не дальше этого от её лучшего варианта.
 const ALT_DELTA: f32 = 0.06;
@@ -457,15 +471,20 @@ fn read_word(
     xh: f32,
     t: &Templates,
     force: bool,
+    page: Option<&PageSet>,
 ) -> Vec<GlyphGuess> {
     let gs = &w.glyphs;
     let whole: Vec<Option<GlyphGuess>> = gs
         .iter()
         .map(|g| {
             let feat = Features::of_glyph(labels, &g.comps, g.bbox, baseline, xh);
-            let choices = t.classify(&feat, TOP_N, None);
+            let choices = t.classify(&feat, TOP_N, page);
             let height = (feat.top - feat.bottom) * xh;
-            (!choices.is_empty()).then_some(GlyphGuess { choices, height })
+            (!choices.is_empty()).then_some(GlyphGuess {
+                choices,
+                feat,
+                height,
+            })
         })
         .collect();
     let suspect: Vec<bool> = whole
@@ -559,12 +578,16 @@ fn read_word(
                 let Some(feat) = Features::of_region(labels, &parts, baseline, xh) else {
                     continue;
                 };
-                let choices = t.classify(&feat, TOP_N, None);
+                let choices = t.classify(&feat, TOP_N, page);
                 if choices.is_empty() {
                     continue;
                 }
                 let height = (feat.top - feat.bottom) * xh;
-                Some(GlyphGuess { choices, height })
+                Some(GlyphGuess {
+                    choices,
+                    feat,
+                    height,
+                })
             };
             let g = guess.expect("ответ есть");
             let width = (atoms[j - 1].x1 - atoms[i].x0 + 1) as f32 / xh;
@@ -765,7 +788,7 @@ fn read_line<'a>(
             xh: l.x_height,
             baseline: l.baseline,
             src: w,
-            glyphs: read_word(labels, w, l.baseline, l.x_height, templates, false),
+            glyphs: read_word(labels, w, l.baseline, l.x_height, templates, false, None),
         })
         .filter(|w| !w.glyphs.is_empty())
         .collect();
@@ -844,35 +867,127 @@ impl OcrEngine for TemplateEngine {
             langs: page_langs(lex, &lines, page_script),
         });
 
-        let out = lines
-            .into_iter()
-            .filter(|(_, ws)| !ws.is_empty())
-            .map(|(bbox, ws)| {
-                let line_script = majority(&mut ws.iter().map(word_script)).or(page_script);
-                let mut words: Vec<Word> = Vec::new();
-                let mut prev: Option<&WordGuess> = None;
-                for w in &ws {
-                    let (mut text, mut confidence) = decode_word(w, line_script, speller.as_ref());
-                    // Не слово — перечитать с разрезами всех широких букв.
-                    if let Some(sp) = speller.as_ref() {
-                        if text.chars().any(char::is_alphabetic) && !sp.is_word_text(&text) {
+        // 1. Первое чтение: эталоны шрифтов; не-слово — ещё раз с разрезами.
+        let scripts: Vec<Option<Script>> = lines
+            .iter()
+            .map(|(_, ws)| majority(&mut ws.iter().map(word_script)).or(page_script))
+            .collect();
+        let labels = &seg.labels;
+        let reread = |w: &WordGuess, force: bool, page: Option<&PageSet>| {
+            read_word(labels, w.src, w.baseline, w.xh, templates, force, page)
+        };
+        let mut decoded: Vec<Vec<(String, f32)>> = lines
+            .iter()
+            .zip(&scripts)
+            .map(|((_, ws), &sc)| {
+                ws.iter()
+                    .map(|w| {
+                        let (text, conf) = decode_word(w, sc, speller.as_ref());
+                        if let Some(sp) = speller.as_ref() {
+                            if text.chars().any(char::is_alphabetic) && !sp.is_word_text(&text) {
+                                let again = WordGuess {
+                                    glyphs: reread(w, true, None),
+                                    ..*w
+                                };
+                                let (t2, c2) = decode_word(&again, sc, Some(sp));
+                                if sp.is_word_text(&t2) {
+                                    return (t2, c2);
+                                }
+                            }
+                        }
+                        (text, conf)
+                    })
+                    .collect()
+            })
+            .collect();
+
+        // 2. Эталоны страницы — буквы словарных и уверенных слов; с ними
+        // перечитываются слова, которых нет в словаре.
+        if let Some(sp) = speller.as_ref() {
+            let mut set = PageSet::default();
+            for ((_, ws), ds) in lines.iter().zip(&decoded) {
+                for (w, (text, conf)) in ws.iter().zip(ds) {
+                    if *conf < DICT_CONFIDENCE
+                        || text.chars().count() != w.glyphs.len()
+                        || !sp.is_word_text(text)
+                    {
+                        continue;
+                    }
+                    for (g, c) in w.glyphs.iter().zip(text.chars()) {
+                        if c.is_alphanumeric() && g.choices[0].dist <= SAMPLE_DIST {
+                            set.add(templates, c, g.feat.clone());
+                        }
+                    }
+                }
+            }
+            if set.len() >= MIN_PAGE_SAMPLES {
+                for (li, (_, ws)) in lines.iter().enumerate() {
+                    for (wi, w) in ws.iter().enumerate() {
+                        let text = &decoded[li][wi].0;
+                        if !text.chars().any(char::is_alphabetic) || sp.is_word_text(text) {
+                            continue;
+                        }
+                        for force in [false, true] {
                             let again = WordGuess {
-                                glyphs: read_word(
-                                    &seg.labels,
-                                    w.src,
-                                    w.baseline,
-                                    w.xh,
-                                    templates,
-                                    true,
-                                ),
+                                glyphs: reread(w, force, Some(&set)),
                                 ..*w
                             };
-                            let (t2, c2) = decode_word(&again, line_script, Some(sp));
+                            let (t2, c2) = decode_word(&again, scripts[li], Some(sp));
                             if sp.is_word_text(&t2) {
-                                (text, confidence) = (t2, c2);
+                                decoded[li][wi] = (t2, c2);
+                                break;
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // 3. Запятая, прочитанная точкой (хвост смазан): после «точки»
+        // слово со строчной буквы, а запятая среди близких вариантов.
+        // Сокращения («г.», «т.е.») не трогаются: в слове меньше трёх букв.
+        let order: Vec<(usize, usize)> = lines
+            .iter()
+            .enumerate()
+            .flat_map(|(li, (_, ws))| (0..ws.len()).map(move |wi| (li, wi)))
+            .collect();
+        for k in 0..order.len().saturating_sub(1) {
+            let (li, wi) = order[k];
+            let (nl, nw) = order[k + 1];
+            let next_lower = decoded[nl][nw]
+                .0
+                .chars()
+                .find(|c| c.is_alphanumeric())
+                .is_some_and(char::is_lowercase);
+            let (text, _) = &decoded[li][wi];
+            let w = &lines[li].1[wi];
+            let letters = text.chars().filter(|c| c.is_alphabetic()).count();
+            if !next_lower
+                || !text.ends_with('.')
+                || letters < 3
+                || text.chars().count() != w.glyphs.len()
+            {
+                continue;
+            }
+            let last = &w.glyphs[w.glyphs.len() - 1].choices;
+            if last
+                .iter()
+                .any(|c| c.ch == ',' && c.dist <= last[0].dist + COMMA_MARGIN)
+            {
+                let t = &mut decoded[li][wi].0;
+                t.pop();
+                t.push(',');
+            }
+        }
+
+        let out = lines
+            .into_iter()
+            .zip(decoded)
+            .filter(|((_, ws), _)| !ws.is_empty())
+            .map(|((bbox, ws), ds)| {
+                let mut words: Vec<Word> = Vec::new();
+                let mut prev: Option<&WordGuess> = None;
+                for (w, (text, confidence)) in ws.iter().zip(ds) {
                     // Слово, разорванное узким промежутком: «0,1», «2019»
                     // (у «1» широкие поля), «1 .», «п ’ятдесят», «235- 17».
                     if let (Some(p), Some(last)) = (prev, words.last_mut()) {
