@@ -60,3 +60,31 @@ dialog-files = Документи та зображення
 about-text = Glyph { $version }. Розпізнавання тексту й робота з PDF без інтернету.
 about-license = Вільна програма, ліцензія GPL-3.0.
 close = Закрити
+
+tb-cancel = Скасувати
+tb-save-first = Спершу розпізнайте документ
+tb-exact = Точна копія
+tb-exact-hint = Word повторить сторінку до міліметра: кожен рядок у рамці на своєму місці. Звичайний режим зручніше редагувати.
+recognizing = Розпізнаю: сторінка { $page } з { $total }
+recognizing-start = Готую розпізнавання…
+cancelling = Скасовую…
+recognized = { $count ->
+    [0] Розпізнано, сумнівних слів немає
+    [one] Розпізнано, { $count } сумнівне слово
+    [few] Розпізнано, { $count } сумнівні слова
+   *[many] Розпізнано, { $count } сумнівних слів
+}
+recognize-cancelled = Розпізнавання скасовано
+review-unsure = Сумнівних: { $count }
+review-none = Сумнівних слів немає
+review-prev = Попереднє сумнівне
+review-next = Наступне сумнівне
+review-word = Слово:
+review-fix = Виправити
+review-ok = Правильно
+review-page-empty = На цій сторінці текст не знайдено.
+saved = Збережено: { $file }
+save-word = Документ Word
+save-text = Текст
+error-recognize = Не вдалося розпізнати { $file }: { $reason }
+error-save = Не вдалося зберегти { $file }: { $reason }

@@ -274,12 +274,24 @@ fn decode_word(
     }
 
     let picks = best.1;
-    let worst = picks.iter().map(|c| c.dist).fold(0f32, f32::max);
-    (
-        picks.iter().map(|c| c.ch).collect(),
-        (1.0 - worst / DIST_ZERO_CONF).clamp(0.0, 1.0),
-    )
+    // Уверенность — по худшей букве или цифре: размытая запятая после
+    // слова не делает сомнительным само слово.
+    let worst = picks
+        .iter()
+        .filter(|c| c.ch.is_alphanumeric())
+        .map(|c| c.dist)
+        .fold(0f32, f32::max);
+    let text: String = picks.iter().map(|c| c.ch).collect();
+    let mut confidence = (1.0 - worst / DIST_ZERO_CONF).clamp(0.0, 1.0);
+    // Слово из словаря (или число) — подтверждено, хоть буквы и размыты.
+    if letters >= 2 && speller.is_some_and(|sp| sp.is_word_text(&text)) {
+        confidence = confidence.max(DICT_CONFIDENCE);
+    }
+    (text, confidence)
 }
+
+/// Уверенность словарного слова не ниже этой.
+const DICT_CONFIDENCE: f32 = 0.85;
 
 /// Гипотеза о слове с вариантами каждой буквы (цена, вариант) от лучшего.
 struct Plan {

@@ -6,6 +6,8 @@ use eframe::egui::{self, Key, KeyboardShortcut, Modifiers, RichText};
 use glyph_i18n::{I18n, Lang};
 use serde::{Deserialize, Serialize};
 
+use crate::recognize::{Job, Outcome};
+use crate::review::Review;
 use crate::shot::Shot;
 use crate::viewer::{DocView, Zoom};
 use crate::worker::{self, OpenError, Request, Response, Worker};
@@ -25,6 +27,8 @@ pub struct Settings {
     /// Код языка интерфейса; `None` — как в системе.
     pub lang: Option<String>,
     pub recent: Vec<PathBuf>,
+    /// Сохранять Word точной копией (строки в рамках на своих местах).
+    pub exact: bool,
 }
 
 impl Settings {
@@ -43,6 +47,10 @@ pub struct GlyphApp {
     next_id: u64,
     error: Option<String>,
     show_about: bool,
+    /// Распознавание, которое идёт сейчас.
+    job: Option<Job>,
+    /// Сообщение в строке состояния (сохранено, распознано).
+    notice: Option<String>,
     /// Режим снимка окна (`GLYPH_SHOT`), настройки тогда не сохраняются.
     shot: Option<Shot>,
 }
@@ -74,6 +82,8 @@ impl GlyphApp {
             next_id: 1,
             error: None,
             show_about: false,
+            job: None,
+            notice: None,
             shot,
         };
         if let Some(p) = open {
@@ -134,8 +144,88 @@ impl GlyphApp {
     }
 
     fn close(&mut self, ctx: &egui::Context) {
+        if let Some(job) = self.job.take() {
+            job.cancel();
+        }
+        self.notice = None;
         self.doc = None;
         ctx.send_viewport_cmd(egui::ViewportCommand::Title("Glyph".into()));
+    }
+
+    /// Запустить распознавание открытого документа.
+    fn recognize(&mut self, ctx: &egui::Context) {
+        if self.job.is_some() {
+            return;
+        }
+        if let Some(doc) = &self.doc {
+            self.notice = None;
+            self.job = Some(Job::start(ctx, doc.id, doc.path.clone()));
+        }
+    }
+
+    /// Ход и итог распознавания.
+    fn poll_job(&mut self) {
+        let Some(job) = &mut self.job else { return };
+        let Some(outcome) = job.poll() else { return };
+        let id = job.doc;
+        self.job = None;
+        let Some(doc) = self.doc.as_mut().filter(|d| d.id == id) else {
+            return; // документ уже закрыт
+        };
+        match outcome {
+            Outcome::Done(d) => {
+                let review = Review::new(*d);
+                let n = review.unsure().len();
+                self.notice = Some(self.t.tr_args("recognized", &[("count", n.into())]));
+                doc.review = Some(review);
+            }
+            Outcome::Cancelled => self.notice = Some(self.t.tr("recognize-cancelled")),
+            Outcome::Failed(reason) => {
+                let file = Self::file_name(&doc.path);
+                self.error = Some(self.t.tr_args(
+                    "error-recognize",
+                    &[("file", file.into()), ("reason", reason.into())],
+                ));
+            }
+        }
+    }
+
+    /// Сохранить распознанный документ в Word или TXT.
+    fn save_dialog(&mut self) {
+        let Some(doc) = &self.doc else { return };
+        let Some(review) = &doc.review else { return };
+        let stem = doc
+            .path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "document".into());
+        let picked = rfd::FileDialog::new()
+            .add_filter(self.t.tr("save-word"), &["docx"])
+            .add_filter(self.t.tr("save-text"), &["txt"])
+            .set_file_name(format!("{stem}.docx"))
+            .save_file();
+        let Some(path) = picked else { return };
+        let path = if glyph_export::Format::from_path(&path).is_none() {
+            path.with_extension("docx")
+        } else {
+            path
+        };
+        let format = glyph_export::Format::from_path(&path).unwrap_or(glyph_export::Format::Docx);
+        let mode = if self.settings.exact {
+            glyph_export::Mode::Exact
+        } else {
+            glyph_export::Mode::Editable
+        };
+        let file = Self::file_name(&path);
+        match glyph_export::export_with(&review.doc, &path, format, mode) {
+            Ok(()) => self.notice = Some(self.t.tr_args("saved", &[("file", file.into())])),
+            Err(e) => {
+                self.error = Some(self.t.tr_args(
+                    "error-save",
+                    &[("file", file.into()), ("reason", e.to_string().into())],
+                ))
+            }
+        }
     }
 
     fn handle_responses(&mut self, ctx: &egui::Context) {
@@ -303,11 +393,69 @@ impl GlyphApp {
                 self.open_dialog(&ctx);
             }
             ui.separator();
-            let soon = self.t.tr("tb-soon");
-            ui.add_enabled(false, egui::Button::new(self.t.tr("tb-recognize")))
-                .on_disabled_hover_text(&soon);
-            ui.add_enabled(false, egui::Button::new(self.t.tr("tb-save")))
-                .on_disabled_hover_text(&soon);
+            match &self.job {
+                Some(job) => {
+                    let (done, total) = job.progress;
+                    let text = if job.is_cancelling() {
+                        self.t.tr("cancelling")
+                    } else if total == 0 {
+                        self.t.tr("recognizing-start")
+                    } else {
+                        self.t.tr_args(
+                            "recognizing",
+                            &[
+                                ("page", (done + 1).min(total).into()),
+                                ("total", total.into()),
+                            ],
+                        )
+                    };
+                    let frac = if total == 0 {
+                        0.0
+                    } else {
+                        done as f32 / total as f32
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(220.0)
+                            .text(text)
+                            .animate(true),
+                    );
+                    if ui
+                        .add_enabled(
+                            !job.is_cancelling(),
+                            egui::Button::new(self.t.tr("tb-cancel")),
+                        )
+                        .clicked()
+                    {
+                        job.cancel();
+                    }
+                }
+                None => {
+                    let ready = self.doc.as_ref().is_some_and(|d| d.page_count().is_some());
+                    if ui
+                        .add_enabled(
+                            ready,
+                            egui::Button::new(format!("🔍 {}", self.t.tr("tb-recognize"))),
+                        )
+                        .clicked()
+                    {
+                        self.recognize(&ctx);
+                    }
+                }
+            }
+            let can_save = self.doc.as_ref().is_some_and(|d| d.review.is_some());
+            if ui
+                .add_enabled(
+                    can_save,
+                    egui::Button::new(format!("💾 {}", self.t.tr("tb-save"))),
+                )
+                .on_disabled_hover_text(self.t.tr("tb-save-first"))
+                .clicked()
+            {
+                self.save_dialog();
+            }
+            ui.checkbox(&mut self.settings.exact, self.t.tr("tb-exact"))
+                .on_hover_text(self.t.tr("tb-exact-hint"));
 
             if let Some(doc) = &mut self.doc {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -342,6 +490,10 @@ impl GlyphApp {
         ui.horizontal(|ui| match &self.doc {
             Some(doc) => {
                 ui.label(Self::file_name(&doc.path));
+                if let Some(n) = &self.notice {
+                    ui.separator();
+                    ui.label(n);
+                }
                 if let Some(n) = doc.page_count() {
                     ui.separator();
                     ui.label(self.t.tr_args(
@@ -524,6 +676,7 @@ impl eframe::App for GlyphApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_responses(&ctx);
+        self.poll_job();
         self.shortcuts(&ctx);
 
         egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
@@ -557,17 +710,38 @@ impl eframe::App for GlyphApp {
         self.dialogs(&ctx);
 
         if let Some(shot) = &mut self.shot {
+            let mut start = false;
             let ready = match &mut self.doc {
                 Some(doc) if doc.page_count().is_some() => {
                     if let Some(p) = shot.take_page() {
                         doc.go_to(p);
                     }
-                    doc.is_idle()
+                    if shot.recognize {
+                        match &doc.review {
+                            None => {
+                                start = self.job.is_none();
+                                false
+                            }
+                            // Есть сомнительные — показать первое.
+                            Some(r) if r.selected.is_none() && r.step(true).is_some() => {
+                                if let Some(first) = r.step(true) {
+                                    doc.select_word(first);
+                                }
+                                false
+                            }
+                            Some(_) => doc.is_idle(),
+                        }
+                    } else {
+                        doc.is_idle()
+                    }
                 }
                 Some(_) => false,
                 None => true,
             };
             shot.tick(&ctx, ready);
+            if start {
+                self.recognize(&ctx);
+            }
         }
     }
 

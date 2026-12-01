@@ -3,7 +3,8 @@
 //! `GLYPH_SHOT=out.png glyph-app файл.pdf` — открыть файл, дождаться,
 //! пока видимые страницы нарисуются, сохранить снимок окна и выйти.
 //! Дополнительно: `GLYPH_SHOT_LANG=uk` — язык интерфейса,
-//! `GLYPH_SHOT_PAGE=25` — прокрутить к странице, `GLYPH_SHOT_ZOOM=150` — масштаб в %.
+//! `GLYPH_SHOT_PAGE=25` — прокрутить к странице, `GLYPH_SHOT_ZOOM=150` — масштаб в %,
+//! `GLYPH_SHOT_RECOGNIZE=1` — распознать и выбрать первое сомнительное слово.
 
 use std::path::PathBuf;
 
@@ -14,6 +15,7 @@ pub struct Shot {
     pub lang: Option<String>,
     pub page: Option<usize>,
     pub zoom: Option<f32>,
+    pub recognize: bool,
     /// Сколько кадров подряд всё готово.
     calm: u32,
     started: bool,
@@ -29,6 +31,7 @@ impl Shot {
             lang: std::env::var("GLYPH_SHOT_LANG").ok(),
             page: num("GLYPH_SHOT_PAGE").map(|p| (p as usize).saturating_sub(1)),
             zoom: num("GLYPH_SHOT_ZOOM"),
+            recognize: std::env::var_os("GLYPH_SHOT_RECOGNIZE").is_some(),
             calm: 0,
             started: false,
             page_done: false,

@@ -1784,8 +1784,11 @@ name = "glyph-app"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "glyph-convert",
  "glyph-core",
+ "glyph-export",
  "glyph-i18n",
+ "glyph-ocr",
  "glyph-pdf",
  "image",
  "rfd",

@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use eframe::egui::{self, pos2, vec2, Color32, Rect, TextureHandle, Vec2};
 use glyph_i18n::I18n;
 
+use crate::review::{Review, WordId, UNSURE};
 use crate::worker::{Kind, Request, Response, Worker};
 
 /// 100 % — страница в натуральную величину: 1 пункт = 1/72 дюйма,
@@ -55,6 +56,12 @@ pub struct DocView {
     /// для которой список уже подстроен.
     thumbs_viewport: (f32, f32),
     thumbs_followed: usize,
+    /// Распознанный текст на проверке.
+    pub review: Option<Review>,
+    /// Прокрутить страницы к этому слову.
+    scroll_word: Option<WordId>,
+    /// Высота области страниц в прошлом кадре.
+    view_h: f32,
 }
 
 impl DocView {
@@ -74,6 +81,9 @@ impl DocView {
             scroll_to: None,
             thumbs_viewport: (0.0, 0.0),
             thumbs_followed: 0,
+            review: None,
+            scroll_word: None,
+            view_h: 0.0,
         }
     }
 
@@ -102,6 +112,14 @@ impl DocView {
             && self.pending.is_empty()
             && self.text_pending.is_empty()
             && self.scroll_to.is_none()
+    }
+
+    /// Выбрать слово на проверку и показать его на странице.
+    pub fn select_word(&mut self, id: WordId) {
+        if let Some(r) = &mut self.review {
+            r.select(id);
+            self.scroll_word = Some(id);
+        }
     }
 
     pub fn zoom_by(&mut self, k: f32) {
@@ -260,6 +278,14 @@ impl DocView {
                     ui.weak(t.tr_args("page-short", &[("page", (page + 1).into())]));
                 });
                 ui.separator();
+                if self
+                    .review
+                    .as_ref()
+                    .is_some_and(|r| page < r.doc.pages.len())
+                {
+                    self.review_panel(ui, t, page);
+                    return;
+                }
                 match self.texts.get(&page) {
                     None => {
                         ui.weak(t.tr("text-loading"));
@@ -284,6 +310,130 @@ impl DocView {
                     }
                 }
             });
+    }
+
+    /// Распознанный текст страницы: сомнительные слова выделены, по клику
+    /// слово выбирается, показывается на скане и его можно исправить.
+    fn review_panel(&mut self, ui: &mut egui::Ui, t: &I18n, page: usize) {
+        let Some(review) = &mut self.review else {
+            return;
+        };
+        let unsure = review.unsure().len();
+        let mut pick: Option<WordId> = None;
+        ui.horizontal(|ui| {
+            if unsure == 0 {
+                ui.label(t.tr("review-none"));
+            } else {
+                ui.label(t.tr_args("review-unsure", &[("count", unsure.into())]));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("▶").on_hover_text(t.tr("review-next")).clicked() {
+                        pick = review.step(true);
+                    }
+                    if ui.button("◀").on_hover_text(t.tr("review-prev")).clicked() {
+                        pick = review.step(false);
+                    }
+                });
+            }
+        });
+        // Выбранное слово: поле исправления.
+        if let Some(id) = review.selected {
+            let shown = review.word(id).map(|w| w.text.clone()).unwrap_or_default();
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(t.tr("review-word"));
+                    let resp =
+                        ui.add(egui::TextEdit::singleline(&mut review.edit).desired_width(160.0));
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let changed = review.edit.trim() != shown;
+                    let label = if changed {
+                        t.tr("review-fix")
+                    } else {
+                        t.tr("review-ok")
+                    };
+                    if ui.button(label).clicked() || enter {
+                        review.apply_edit();
+                        pick = review.step(true).filter(|&n| Some(n) != review.selected);
+                    }
+                });
+            });
+        }
+        ui.add_space(4.0);
+        // (блок, [(слово, текст, уверенность)]) — копия, чтобы рисовать без займа.
+        // (блок, [(слово, текст, уверенность)], строки таблицы) — копия,
+        // чтобы рисовать без займа. Таблица показывается по строкам.
+        type Shown = (usize, Vec<(usize, String, f32)>, Vec<String>);
+        let blocks: Vec<Shown> = review
+            .doc
+            .pages
+            .get(page)
+            .map(|p| {
+                p.blocks
+                    .iter()
+                    .flat_map(|b| b.flatten())
+                    .enumerate()
+                    .filter_map(|(bi, b)| match &b.kind {
+                        glyph_core::BlockKind::Image { .. } => None,
+                        glyph_core::BlockKind::Table { rows, .. } => Some((
+                            bi,
+                            Vec::new(),
+                            rows.iter().map(|r| r.join("  │  ")).collect(),
+                        )),
+                        _ => Some((
+                            bi,
+                            b.words
+                                .iter()
+                                .enumerate()
+                                .map(|(wi, w)| (wi, w.text.clone(), w.confidence))
+                                .collect(),
+                            Vec::new(),
+                        )),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let selected = review.selected;
+        egui::ScrollArea::vertical()
+            .id_salt(("review", page))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if blocks
+                    .iter()
+                    .all(|(_, ws, rows)| ws.is_empty() && rows.is_empty())
+                {
+                    ui.label(t.tr("review-page-empty"));
+                }
+                for (bi, ws, rows) in &blocks {
+                    for row in rows {
+                        ui.label(egui::RichText::new(row).monospace());
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (wi, text, conf) in ws {
+                            let id = WordId {
+                                page,
+                                block: *bi,
+                                word: *wi,
+                            };
+                            let mut rt = egui::RichText::new(text);
+                            if *conf < UNSURE {
+                                rt = rt.color(ui.visuals().warn_fg_color).underline();
+                            }
+                            let sel = selected == Some(id);
+                            let resp = ui.add(egui::Button::selectable(sel, rt).frame(sel));
+                            if resp.clicked() {
+                                pick = Some(id);
+                            }
+                            if sel && self.scroll_word.is_some() {
+                                resp.scroll_to_me(Some(egui::Align::Center));
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+            });
+        if let Some(id) = pick {
+            self.select_word(id);
+        }
     }
 
     fn pages_view(&mut self, ui: &mut egui::Ui, worker: &Worker, pages: &[Vec2]) {
@@ -313,6 +463,19 @@ impl DocView {
             area = area.vertical_scroll_offset(tops.get(i).copied().unwrap_or(0.0));
             self.current = i;
         }
+        // К выбранному слову: оно посередине области страниц.
+        if let Some(id) = self.scroll_word.take() {
+            if let (Some(review), Some(&top)) = (&self.review, tops.get(id.page)) {
+                if let Some((r, (_, ph))) = review.word_rect(id) {
+                    let k = pages[id.page].y * s / ph.max(1.0);
+                    let y = top + PAGE_GAP + (r.y + r.h / 2.0) * k;
+                    area = area.vertical_scroll_offset((y - self.view_h / 2.0).max(0.0));
+                    self.current = id.page;
+                }
+            }
+        }
+        self.view_h = ui.available_height();
+        let mut clicked_word: Option<WordId> = None;
         let mut visible_pages = Vec::new();
         let out = area.show_viewport(ui, |ui, viewport| {
             let (rect, _) = ui.allocate_exact_size(vec2(content_w, total), egui::Sense::hover());
@@ -350,9 +513,65 @@ impl DocView {
                         self.request(worker, i, Kind::Page, want);
                     }
                 }
+                // Рамки сомнительных слов и выбранного; клик выбирает слово.
+                if let Some(review) = &self.review {
+                    if let Some(dp) = review.doc.pages.get(i) {
+                        let (kx, ky) = (
+                            r.width() / dp.width.max(1.0),
+                            r.height() / dp.height.max(1.0),
+                        );
+                        let to_screen = |b: glyph_core::Rect| {
+                            Rect::from_min_size(
+                                pos2(r.left() + b.x * kx, r.top() + b.y * ky),
+                                vec2(b.w * kx, b.h * ky),
+                            )
+                            .expand(1.5)
+                        };
+                        let click = ui.input(|inp| {
+                            inp.pointer
+                                .primary_clicked()
+                                .then(|| inp.pointer.interact_pos())
+                                .flatten()
+                        });
+                        for (id, w) in review.words(i) {
+                            let Some(b) = w.bbox else { continue };
+                            let sr = to_screen(b);
+                            if review.selected == Some(id) {
+                                painter.rect_filled(
+                                    sr,
+                                    2.0,
+                                    ui.visuals().selection.bg_fill.gamma_multiply(0.35),
+                                );
+                                painter.rect_stroke(
+                                    sr,
+                                    2.0,
+                                    ui.visuals().selection.stroke,
+                                    egui::StrokeKind::Outside,
+                                );
+                            } else if w.confidence < UNSURE {
+                                painter.rect_stroke(
+                                    sr,
+                                    2.0,
+                                    egui::Stroke::new(1.5, Color32::from_rgb(230, 140, 20)),
+                                    egui::StrokeKind::Outside,
+                                );
+                            }
+                            if click.is_some_and(|p| {
+                                sr.contains(p) && ui.rect_contains_pointer(viewport_screen(ui))
+                            }) {
+                                clicked_word = Some(id);
+                            }
+                        }
+                    }
+                }
             }
             viewport
         });
+        if let Some(id) = clicked_word {
+            if let Some(review) = &mut self.review {
+                review.select(id);
+            }
+        }
 
         // Текущая страница — та, что пересекает середину экрана.
         let vp = out.inner;
@@ -369,6 +588,11 @@ impl DocView {
                 .retain(|&(i, kind, _)| kind == Kind::Thumb || (lo..=hi).contains(&i));
         }
     }
+}
+
+/// Видимая часть области прокрутки на экране.
+fn viewport_screen(ui: &egui::Ui) -> Rect {
+    ui.clip_rect()
 }
 
 fn paint_texture(p: &egui::Painter, tex: &TextureHandle, r: Rect) {

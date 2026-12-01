@@ -17,3 +17,6 @@ eframe.workspace = true
 rfd.workspace = true
 serde.workspace = true
 image.workspace = true
+glyph-convert.workspace = true
+glyph-ocr.workspace = true
+glyph-export.workspace = true

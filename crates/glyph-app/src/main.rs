@@ -5,6 +5,8 @@
 
 mod app;
 mod fonts;
+mod recognize;
+mod review;
 mod shot;
 mod viewer;
 mod worker;

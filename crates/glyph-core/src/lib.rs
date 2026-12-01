@@ -213,6 +213,16 @@ impl Block {
         }
     }
 
+    /// Этот блок и все вложенные (в колонках), по порядку.
+    pub fn flatten(&self) -> Vec<&Block> {
+        match &self.kind {
+            BlockKind::Columns { columns } => {
+                columns.iter().flatten().flat_map(Block::flatten).collect()
+            }
+            _ => vec![self],
+        }
+    }
+
     /// Этот блок и все вложенные (в колонках), для обхода слов.
     pub fn flatten_mut(&mut self) -> Vec<&mut Block> {
         if !matches!(self.kind, BlockKind::Columns { .. }) {

@@ -59,3 +59,30 @@ dialog-files = Documents and images
 about-text = Glyph { $version }. Offline text recognition and PDF tools.
 about-license = Free software, licensed under GPL-3.0.
 close = Close
+
+tb-cancel = Cancel
+tb-save-first = Recognize the document first
+tb-exact = Exact copy
+tb-exact-hint = Word will match the page to the millimetre: every line in a frame at its place. The normal mode is easier to edit.
+recognizing = Recognizing: page { $page } of { $total }
+recognizing-start = Preparing recognition…
+cancelling = Cancelling…
+recognized = { $count ->
+    [0] Recognized, no doubtful words
+    [one] Recognized, { $count } doubtful word
+   *[other] Recognized, { $count } doubtful words
+}
+recognize-cancelled = Recognition cancelled
+review-unsure = Doubtful: { $count }
+review-none = No doubtful words
+review-prev = Previous doubtful word
+review-next = Next doubtful word
+review-word = Word:
+review-fix = Fix
+review-ok = Correct
+review-page-empty = No text found on this page.
+saved = Saved: { $file }
+save-word = Word document
+save-text = Text
+error-recognize = Could not recognize { $file }: { $reason }
+error-save = Could not save { $file }: { $reason }
