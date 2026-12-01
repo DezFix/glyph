@@ -22,6 +22,10 @@ enum Cmd {
         /// Куда сохранить; по умолчанию рядом с исходником, .docx
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Word — точная копия: каждая строка на своём месте листа
+        /// (выглядит как оригинал, править менее удобно)
+        #[arg(long)]
+        exact: bool,
     },
     /// Показать доступные модули
     Tools,
@@ -43,8 +47,14 @@ fn engine() -> Box<dyn OcrEngine> {
     glyph_ocr::default_engine()
 }
 
-fn convert_file(input: &Path, output: Option<PathBuf>, engine: Box<dyn OcrEngine>) -> Result<()> {
-    let convert = glyph_convert::Convert::new(engine);
+fn convert_file(
+    input: &Path,
+    output: Option<PathBuf>,
+    exact: bool,
+    engine: Box<dyn OcrEngine>,
+) -> Result<()> {
+    let mut convert = glyph_convert::Convert::new(engine);
+    convert.exact = exact;
     let output = output.unwrap_or_else(|| input.with_extension("docx"));
     let started = std::time::Instant::now();
     let report = convert.convert(input, &output, &mut Stderr)?;
@@ -79,7 +89,11 @@ fn run(cli: Cli) -> Result<()> {
                 println!("{:<10} {}  ({})", t.id(), t.title(), t.accepts().join(", "));
             }
         }
-        Cmd::Convert { input, output } => convert_file(&input, output, engine())?,
+        Cmd::Convert {
+            input,
+            output,
+            exact,
+        } => convert_file(&input, output, exact, engine())?,
     }
     Ok(())
 }
@@ -128,7 +142,7 @@ fn main() -> ExitCode {
         let mut failed = false;
         for input in args.iter().map(PathBuf::from) {
             println!("{}", input.display());
-            if let Err(e) = convert_file(&input, None, engine()) {
+            if let Err(e) = convert_file(&input, None, false, engine()) {
                 eprintln!("Ошибка: {e:#}");
                 failed = true;
             }

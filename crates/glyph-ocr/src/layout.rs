@@ -136,6 +136,7 @@ fn paragraphs(
             if ls[0].style.x_height > 0.0 {
                 let first = ls[0].style.baseline;
                 format.first_baseline = Some(first);
+                format.baselines = ls.iter().map(|l| l.style.baseline).collect();
                 if let (Some(pb), Some(p)) = (*prev_baseline, format.line_pitch) {
                     format.space_before = (first - pb - p).max(0.0);
                 }

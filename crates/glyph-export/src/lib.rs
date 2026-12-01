@@ -4,9 +4,10 @@ use std::fs::File;
 use std::path::Path;
 
 use docx_rs::{
-    AlignmentType, Docx, HeightRule, LineSpacing, LineSpacingType, PageMargin, Paragraph, Pic, Run,
-    RunFonts, SpecialIndentType, Table, TableCell, TableCellMargins, TableLayoutType, TableRow,
-    VAlignType, WidthType,
+    AlignmentType, Docx, DrawingPosition, HeightRule, LineSpacing, LineSpacingType, PageMargin,
+    Paragraph, Pic, RelativeFromHType, RelativeFromVType, Run, RunFonts, SpecialIndentType, Table,
+    TableCell, TableCellMargins, TableLayoutType, TablePositionProperty, TableRow, VAlignType,
+    WidthType,
 };
 use glyph_core::{Align, Block, BlockKind, Document, Error, Page, Rect, Result};
 
@@ -26,7 +27,23 @@ impl Format {
     }
 }
 
+/// Как собирать Word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    /// Обычный документ: абзацы, колонки, таблицы — удобно править.
+    #[default]
+    Editable,
+    /// Точная копия: каждая строка в рамке на своём месте листа, длина
+    /// строки подогнана межбуквенным интервалом, таблицы и картинки на
+    /// своих местах. Выглядит как оригинал, править менее удобно.
+    Exact,
+}
+
 pub fn export(doc: &Document, path: &Path, format: Format) -> Result<()> {
+    export_with(doc, path, format, Mode::Editable)
+}
+
+pub fn export_with(doc: &Document, path: &Path, format: Format, mode: Mode) -> Result<()> {
     let werr = |msg: String| Error::Write {
         path: path.to_owned(),
         msg,
@@ -35,10 +52,11 @@ pub fn export(doc: &Document, path: &Path, format: Format) -> Result<()> {
         Format::Txt => std::fs::write(path, doc.plain_text()).map_err(|e| werr(e.to_string())),
         Format::Docx => {
             let file = File::create(path).map_err(|e| werr(e.to_string()))?;
-            to_docx(doc)
-                .build()
-                .pack(file)
-                .map_err(|e| werr(e.to_string()))
+            let d = match mode {
+                Mode::Editable => to_docx(doc),
+                Mode::Exact => to_docx_exact(doc),
+            };
+            d.build().pack(file).map_err(|e| werr(e.to_string()))
         }
     }
 }
@@ -378,6 +396,192 @@ pub fn to_docx(doc: &Document) -> Docx {
         }
     }
     d
+}
+
+/// Точная копия: строки в рамках с координатами листа.
+pub fn to_docx_exact(doc: &Document) -> Docx {
+    let mut d = Docx::new();
+    if let Some(g) = doc.pages.iter().find_map(geometry) {
+        d = d
+            .page_size(tw(g.width) as u32, tw(g.height) as u32)
+            .page_margin(
+                PageMargin::new()
+                    .left(tw(g.left))
+                    .right(tw(g.right))
+                    .top(tw(g.top))
+                    .bottom(tw(g.bottom))
+                    .header(0)
+                    .footer(0),
+            );
+    }
+    for (i, page) in doc.pages.iter().enumerate() {
+        let k = page.pt_per_unit.unwrap_or(1.0);
+        if i > 0 {
+            d = d.add_paragraph(Paragraph::new().page_break_before(true));
+        }
+        for block in page.blocks.iter().flat_map(leaves) {
+            match &block.kind {
+                BlockKind::Table { rows, cols, rows_y } => {
+                    let ctx = Ctx { k, left: 0.0 };
+                    let mut t = table(block, rows, cols, &ctx);
+                    if let (Some(&x), Some(&y)) = (cols.first(), rows_y.first()) {
+                        t = t.position(
+                            TablePositionProperty::new()
+                                .horizontal_anchor("page")
+                                .vertical_anchor("page")
+                                .position_x(tw(x * k))
+                                .position_y(tw(y * k)),
+                        );
+                    }
+                    d = d.add_table(t);
+                }
+                BlockKind::Image { image } => {
+                    let (Some(img), Some(r)) = (image, block.bbox) else {
+                        continue;
+                    };
+                    let Some(png) = png(img) else { continue };
+                    let pic = Pic::new_with_dimensions(png, img.width, img.height)
+                        .size((r.w * k * EMU) as u32, (r.h * k * EMU) as u32)
+                        .floating()
+                        .relative_from_h(RelativeFromHType::Page)
+                        .relative_from_v(RelativeFromVType::Page)
+                        .position_h(DrawingPosition::Offset((r.x * k * EMU) as i32))
+                        .position_v(DrawingPosition::Offset((r.y * k * EMU) as i32));
+                    d = d.add_paragraph(Paragraph::new().add_run(Run::new().add_image(pic)));
+                }
+                BlockKind::Columns { .. } => {}
+                _ => {
+                    for p in framed_lines(block, k, page.width * k) {
+                        d = d.add_paragraph(p);
+                    }
+                }
+            }
+        }
+    }
+    d
+}
+
+/// Блоки без колонок: колонки раскрываются в свои блоки.
+fn leaves(b: &Block) -> Vec<&Block> {
+    match &b.kind {
+        BlockKind::Columns { columns } => columns.iter().flatten().flat_map(leaves).collect(),
+        _ => vec![b],
+    }
+}
+
+/// Слова абзаца по строкам оригинала (новая строка — слово левее
+/// предыдущего).
+pub fn word_lines(b: &Block) -> Vec<Vec<&glyph_core::Word>> {
+    let mut out: Vec<Vec<&glyph_core::Word>> = Vec::new();
+    let mut last_x: Option<f32> = None;
+    for w in &b.words {
+        let Some(r) = w.bbox else { continue };
+        match (last_x, out.last_mut()) {
+            (Some(x), Some(line)) if r.x > x => line.push(w),
+            _ => out.push(vec![w]),
+        }
+        last_x = Some(r.x);
+    }
+    out
+}
+
+/// Межбуквенный интервал (пункты), с которым строка `text` шрифтом
+/// `face` кеглем `size` займёт ширину `width` (как в оригинале).
+pub fn fit_spacing(text: &str, face: glyph_fonts::Face, size: f32, width: f32) -> f32 {
+    let font = glyph_fonts::font(face).expect("шрифт вшит");
+    let natural: f32 = text
+        .chars()
+        .map(|c| font.metrics(c, size).advance_width)
+        .sum();
+    // Интервал добавляется после каждого знака, кроме последнего.
+    let gaps = text.chars().count().saturating_sub(1).max(1) as f32;
+    // Не больше пятой части кегля: дальше это уже другой шрифт.
+    ((width - natural) / gaps).clamp(-size * 0.2, size * 0.2)
+}
+
+/// Высота строки в рамке и смещение базовой линии от верха рамки
+/// (доли шага строк, как ставит Word при точном интервале).
+const FRAME_BASE: f32 = 0.8;
+
+/// Строки абзаца — абзацы в рамках на своих местах листа.
+fn framed_lines(block: &Block, k: f32, page_w: f32) -> Vec<Paragraph> {
+    let lines = word_lines(block);
+    let size = block.style.size.map(|s| (s * k * 2.0).round() / 2.0);
+    let face = face_of(&block.style);
+    let pitch = block
+        .format
+        .line_pitch
+        .map(|p| p * k)
+        .or(size.map(|s| s * 1.15))
+        .unwrap_or(14.0);
+    let mut out = Vec::new();
+    for (i, ws) in lines.iter().enumerate() {
+        let text = ws
+            .iter()
+            .map(|w| w.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (Some(first), Some(last)) = (
+            ws.first().and_then(|w| w.bbox),
+            ws.last().and_then(|w| w.bbox),
+        ) else {
+            continue;
+        };
+        let (x, right) = (first.x * k, (last.x + last.w) * k);
+        let baseline = match (block.format.baselines.get(i), block.format.first_baseline) {
+            (Some(&b), _) if block.format.baselines.len() == lines.len() => b * k,
+            (_, Some(fb)) => fb * k + i as f32 * pitch,
+            // Нет базовой линии — по низу слова.
+            _ => (first.y + first.h) * k,
+        };
+        let mut run = Run::new().add_text(&text);
+        if let Some(font) = &block.style.font {
+            run = run.fonts(
+                RunFonts::new()
+                    .ascii(font)
+                    .hi_ansi(font)
+                    .cs(font)
+                    .east_asia(font),
+            );
+        }
+        if let Some(sz) = size {
+            run = run.size(((sz * 2.0).round() as usize).max(2));
+            if let Some(face) = face {
+                let cs = fit_spacing(&text, face, sz, right - x);
+                run = run.character_spacing(tw(cs));
+            }
+        }
+        if block.style.bold {
+            run = run.bold();
+        }
+        if block.style.italic {
+            run = run.italic();
+        }
+        // Рамка до правого края листа: строка не переносится, даже если
+        // шрифт Word чуть шире.
+        let width = (page_w - x).max(right - x);
+        out.push(
+            Paragraph::new()
+                .add_run(run)
+                .widow_control(false)
+                .line_spacing(
+                    LineSpacing::new()
+                        .before(0)
+                        .after(0)
+                        .line(tw(pitch))
+                        .line_rule(LineSpacingType::Exact),
+                )
+                .h_anchor("page")
+                .v_anchor("page")
+                .wrap("around")
+                .h_rule("exact")
+                .frame_x(tw(x))
+                .frame_y(tw(baseline - FRAME_BASE * pitch))
+                .frame_width(tw(width) as u32)
+                .frame_height(tw(pitch) as u32),
+        );
+    }
+    out
 }
 
 /// Масштаб страницы и левый край текста (пункты) — для отступов таблиц и
@@ -749,5 +953,52 @@ mod tests {
             "столбец таблицы 100 пт = 2000 твипов"
         );
         assert_eq!(docx.images.len(), 1, "картинка вложена");
+    }
+
+    #[test]
+    fn exact_copy_puts_lines_in_frames() {
+        let face = glyph_fonts::Face::new(glyph_fonts::Family::Serif, false, false);
+        // Интервал растягивает строку ровно до нужной ширины.
+        let font = glyph_fonts::font(face).unwrap();
+        let text = "Строка для подгонки";
+        let natural: f32 = text
+            .chars()
+            .map(|c| font.metrics(c, 12.0).advance_width)
+            .sum();
+        let cs = fit_spacing(text, face, 12.0, natural + 9.0);
+        assert!((cs * (text.chars().count() - 1) as f32 - 9.0).abs() < 1e-3);
+
+        let mut b = para(&["первая строка абзаца", "вторая"], 72.0, 100.0);
+        b.format.baselines = vec![110.0, 124.0];
+        let page = Page {
+            width: 595.28,
+            height: 841.89,
+            blocks: vec![b],
+            pt_per_unit: Some(1.0),
+            ..Default::default()
+        };
+        let mut buf = std::io::Cursor::new(Vec::new());
+        to_docx_exact(&Document {
+            source: None,
+            pages: vec![page],
+        })
+        .build()
+        .pack(&mut buf)
+        .unwrap();
+        let docx = docx_rs::read_docx(&buf.into_inner()).unwrap();
+        let frames: Vec<_> = docx
+            .document
+            .children
+            .iter()
+            .filter_map(|c| match c {
+                docx_rs::DocumentChild::Paragraph(p) => p.property.frame_property.clone(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(frames.len(), 2, "строка — рамка");
+        assert_eq!(frames[0].x, Some(1440), "x = 72 пт");
+        // Верх рамки — базовая линия минус 0.8 шага строк (14 пт).
+        assert_eq!(frames[0].y, Some(tw(110.0 - 0.8 * 14.0)));
+        assert_eq!(frames[1].y, Some(tw(124.0 - 0.8 * 14.0)));
     }
 }

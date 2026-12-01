@@ -150,6 +150,9 @@ pub struct ParaFormat {
     pub line_pitch: Option<f32>,
     /// Базовая линия первой строки от верха страницы (для полей).
     pub first_baseline: Option<f32>,
+    /// Базовые линии всех строк абзаца (для точной копии); пусто —
+    /// неизвестно.
+    pub baselines: Vec<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -271,6 +274,7 @@ impl Page {
             f.space_before *= sy;
             f.line_pitch = f.line_pitch.map(|v| v * sy);
             f.first_baseline = f.first_baseline.map(|v| v * sy);
+            f.baselines.iter_mut().for_each(|v| *v *= sy);
             for w in &mut b.words {
                 if let Some(r) = &mut w.bbox {
                     *r = r.scale(sx, sy);

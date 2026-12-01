@@ -20,6 +20,9 @@ pub struct Convert {
     /// Сразу исправлять однозначные ошибки OCR: смешанные алфавиты
     /// («Петренкo» → «Петренко») и буквы в числах («2O26» → «2026»).
     pub autofix: bool,
+    /// Word — точная копия (строки в рамках на своих местах), а не
+    /// обычный редактируемый документ.
+    pub exact: bool,
 }
 
 impl Default for Convert {
@@ -66,6 +69,7 @@ impl Convert {
             engine,
             keep_images: false,
             autofix: true,
+            exact: false,
         }
     }
 
@@ -184,7 +188,12 @@ impl Convert {
             Error::Unsupported(format!("{} (нужен .docx или .txt)", output.display()))
         })?;
         let (doc, report) = self.recognize(input, progress)?;
-        glyph_export::export(&doc, output, format)?;
+        let mode = if self.exact {
+            glyph_export::Mode::Exact
+        } else {
+            glyph_export::Mode::Editable
+        };
+        glyph_export::export_with(&doc, output, format, mode)?;
         Ok(report)
     }
 }
