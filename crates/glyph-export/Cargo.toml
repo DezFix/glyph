@@ -9,3 +9,4 @@ license.workspace = true
 glyph-core.workspace = true
 glyph-fonts.workspace = true
 docx-rs.workspace = true
+image.workspace = true

@@ -179,7 +179,10 @@ pub fn segment(ink: &Bitmap, p: Params) -> Segmentation {
         .iter()
         .map(|c| {
             let (w, h) = (c.width() as f32, c.height() as f32);
-            if h > 4.0 * th || w > 15.0 * th {
+            // Крупная и разреженная (рамка, сетка таблицы) — тоже графика:
+            // у букв чернила занимают треть рамки и больше.
+            let sparse = w > 3.0 * th && h > 1.5 * th && (c.area as f32) < 0.15 * w * h;
+            if h > 4.0 * th || w > 15.0 * th || sparse {
                 Kind::Graphic
             } else if h >= p.body_min_h * th {
                 Kind::Body
@@ -379,7 +382,16 @@ pub fn segment(ink: &Bitmap, p: Params) -> Segmentation {
     if let Some(page_xh) = page_xh {
         for l in &mut protos {
             let hs = on_base(l);
-            if hs.len() < 3 || l.x_height < 1.25 * page_xh {
+            // Строка из пары знаков («3» в ячейке таблицы): своя оценка
+            // x-высоты — высота этих знаков, цифра выглядела бы строчной.
+            // Если кегль похож на страничный — x-высота страницы.
+            if hs.len() < 5 {
+                if (0.8 * page_xh..=1.6 * page_xh).contains(&l.x_height) {
+                    l.x_height = page_xh;
+                }
+                continue;
+            }
+            if l.x_height < 1.25 * page_xh {
                 continue;
             }
             let tall = hs.iter().filter(|&&h| h as f32 > 1.2 * l.x_height).count();

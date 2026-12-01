@@ -28,6 +28,9 @@ struct Args {
     /// Замерить вёрстку: шрифт, кегль, поля, шаг строк
     #[arg(long)]
     layout: bool,
+    /// Замерить сложные страницы: колонки, таблицы, картинки
+    #[arg(long)]
+    doc: bool,
     /// Порог границы слова (доля x-высоты) для --seg
     #[arg(long)]
     word_gap: Option<f32>,
@@ -42,6 +45,10 @@ fn main() -> anyhow::Result<()> {
     let langs: Vec<&str> = args.lang.iter().map(String::as_str).collect();
     if args.prep {
         return prep(&conds, &langs, args.save.as_deref());
+    }
+    if args.doc {
+        doc(&langs);
+        return Ok(());
     }
     if args.layout {
         layout(&conds, &langs);
@@ -86,6 +93,30 @@ fn main() -> anyhow::Result<()> {
         rows.iter().map(|r| r.wer).sum::<f64>() / n * 100.0
     );
     Ok(())
+}
+
+fn doc(langs: &[&str]) {
+    let rows = bench::run_doc(langs);
+    println!(
+        "{:<14} {:>4} {:>7} {:>7} {:>8} {:>8} {:>7} {:>9} {:>7}",
+        "страница", "язык", "CER", "WER", "колонки", "таблицы", "ячейки", "картинка", "время"
+    );
+    for r in &rows {
+        println!(
+            "{:<14} {:>4} {:>6.1}% {:>6.1}% {:>4}/{:<3} {:>4}/{:<3} {:>6.0}% {:>8.2} {:>5.0}мс",
+            r.page,
+            r.lang,
+            r.cer * 100.0,
+            r.wer * 100.0,
+            r.columns_found,
+            r.columns_true,
+            r.tables_found,
+            r.tables_true,
+            r.cells_ok * 100.0,
+            r.picture_iou,
+            r.time.as_secs_f64() * 1000.0
+        );
+    }
 }
 
 fn layout(conds: &[bench::Condition], langs: &[&str]) {

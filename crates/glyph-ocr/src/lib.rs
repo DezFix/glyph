@@ -12,6 +12,7 @@ mod layout;
 pub mod page;
 pub mod prep;
 pub mod raster;
+pub mod regions;
 pub mod segment;
 pub mod skew;
 
@@ -64,6 +65,31 @@ pub struct Line {
     /// не знает положения слов: тогда рамки оцениваются по длине текста.
     pub words: Vec<Word>,
     pub style: LineStyle,
+}
+
+/// Таблица с линейками: границы столбцов и строк, пиксели листа.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableGrid {
+    pub cols: Vec<f32>,
+    pub rows: Vec<f32>,
+}
+
+/// Картинка на листе: рамка и вырезка.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Picture {
+    pub rect: Rect,
+    pub image: Option<std::sync::Arc<Image>>,
+}
+
+/// Всё, что движок нашёл на листе (до сборки в абзацы).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PageRead {
+    pub lines: Vec<Line>,
+    /// Размер листа в пикселях рамок (у снимка — выпрямленный лист).
+    pub width: f32,
+    pub height: f32,
+    pub tables: Vec<TableGrid>,
+    pub pictures: Vec<Picture>,
 }
 
 /// Распознанная страница: блоки и размер листа в тех же пикселях, что
@@ -119,12 +145,17 @@ pub trait OcrEngine: Send + Sync {
     /// Распознать строки страницы (без разбора на абзацы). Движок
     /// реализует это или [`OcrEngine::read`] (одно через другое).
     fn lines(&self, page: &Image) -> Result<Vec<Line>> {
-        Ok(self.read(page)?.0)
+        Ok(self.read(page)?.lines)
     }
-    /// Строки и размер листа в пикселях их рамок. По умолчанию лист —
-    /// вся картинка.
-    fn read(&self, page: &Image) -> Result<(Vec<Line>, (f32, f32))> {
-        Ok((self.lines(page)?, (page.width as f32, page.height as f32)))
+    /// Строки, таблицы, картинки и размер листа. По умолчанию лист — вся
+    /// картинка, таблиц и картинок нет.
+    fn read(&self, page: &Image) -> Result<PageRead> {
+        Ok(PageRead {
+            lines: self.lines(page)?,
+            width: page.width as f32,
+            height: page.height as f32,
+            ..Default::default()
+        })
     }
     /// Распознать страницу и собрать строки в абзацы.
     fn recognize(&self, page: &Image) -> Result<Vec<Block>> {
@@ -132,9 +163,10 @@ pub trait OcrEngine: Send + Sync {
     }
     /// То же с размером листа.
     fn recognize_page(&self, page: &Image) -> Result<OcrPage> {
-        let (lines, (width, height)) = self.read(page)?;
+        let read = self.read(page)?;
+        let (width, height) = (read.width, read.height);
         Ok(OcrPage {
-            blocks: blocks_from_lines(lines),
+            blocks: layout::blocks_from_page(read),
             width,
             height,
         })

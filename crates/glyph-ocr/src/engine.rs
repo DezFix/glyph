@@ -686,6 +686,42 @@ fn line_size(ws: &[WordGuess], face: glyph_fonts::Face) -> f32 {
     v[v.len() / 2]
 }
 
+/// Вырезать рамку (в пикселях подготовленной страницы, увеличенной в
+/// `scale` раз) из исходной цветной картинки.
+fn crop_rgb(src: &Image, b: Bbox, scale: u32) -> Image {
+    let (x0, y0) = (b.x0 / scale, b.y0 / scale);
+    let (w, h) = (
+        (b.width() / scale).min(src.width - x0),
+        (b.height() / scale).min(src.height - y0),
+    );
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for y in y0..y0 + h {
+        let row = ((y * src.width + x0) * 3) as usize;
+        rgb.extend_from_slice(&src.rgb[row..row + (w * 3) as usize]);
+    }
+    Image {
+        width: w,
+        height: h,
+        rgb,
+    }
+}
+
+/// Вырезать рамку из полутоновой страницы.
+fn crop_gray(g: &crate::raster::Gray, b: Bbox) -> Image {
+    let mut rgb = Vec::with_capacity((b.width() * b.height() * 3) as usize);
+    for y in b.y0..=b.y1 {
+        for x in b.x0..=b.x1 {
+            let v = g.get(x, y);
+            rgb.extend_from_slice(&[v, v, v]);
+        }
+    }
+    Image {
+        width: b.width(),
+        height: b.height(),
+        rgb,
+    }
+}
+
 /// Растянуть строку по вертикали в `fy` раз (рамки, базовая линия,
 /// x-высота, кегль — он мерился по высотам букв).
 fn stretch_line(mut l: Line, fy: f32) -> Line {
@@ -740,7 +776,7 @@ impl OcrEngine for TemplateEngine {
         "glyph"
     }
 
-    fn read(&self, page: &Image) -> Result<(Vec<Line>, (f32, f32))> {
+    fn read(&self, page: &Image) -> Result<crate::PageRead> {
         let prepared = crate::prep::prepare(page);
         let k = prepared.scale as f32;
         let fy = prepared.stretch_y;
@@ -875,7 +911,43 @@ impl OcrEngine for TemplateEngine {
         } else {
             out.into_iter().map(|l| stretch_line(l, fy)).collect()
         };
-        Ok((out, size))
+        // Таблицы и картинки — в координатах выхода.
+        let tables = crate::regions::find_tables(&seg)
+            .into_iter()
+            .map(|g| crate::TableGrid {
+                cols: g.cols.iter().map(|x| x / k).collect(),
+                rows: g.rows.iter().map(|y| y / k * fy).collect(),
+            })
+            .collect();
+        // Вырезка картинки: цветная из исходника, если страница не
+        // поворачивалась и не выпрямлялась, иначе серая из подготовленной.
+        let flat = prepared.page.is_none() && prepared.skew == 0.0;
+        let pictures = crate::regions::find_pictures(&prepared.gray, seg.text_height)
+            .into_iter()
+            .map(|b| {
+                let image = if flat {
+                    crop_rgb(page, b, prepared.scale)
+                } else {
+                    crop_gray(&prepared.gray, b)
+                };
+                crate::Picture {
+                    rect: Rect {
+                        x: b.x0 as f32 / k,
+                        y: b.y0 as f32 / k * fy,
+                        w: b.width() as f32 / k,
+                        h: b.height() as f32 / k * fy,
+                    },
+                    image: Some(std::sync::Arc::new(image)),
+                }
+            })
+            .collect();
+        Ok(crate::PageRead {
+            lines: out,
+            width: size.0,
+            height: size.1,
+            tables,
+            pictures,
+        })
     }
 }
 

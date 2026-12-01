@@ -1,5 +1,12 @@
-//! Сборка строк в абзацы. Пока одна колонка: строки по вертикали,
-//! новый абзац при большом промежутке или красной строке.
+//! Сборка страницы: таблицы, картинки, колонки и абзацы.
+//!
+//! Строки внутри картинок отбрасываются (узор картинки), строки внутри
+//! таблиц раскладываются по ячейкам. Остальное делится рекурсивным
+//! разрезом X-Y: сначала вертикальный коридор во всю высоту области
+//! (колонки, слева направо), иначе горизонтальные промежутки больше
+//! пустой строки (сверху вниз). В конечной области строки собираются в
+//! абзацы: новый абзац при большом промежутке, красной строке или ручном
+//! разрыве.
 //!
 //! Для каждого абзаца определяется и то, как он напечатан: шрифт и
 //! кегль (по начертанию, на которое похожи буквы, и x-высоте),
@@ -9,9 +16,24 @@
 use glyph_core::{Align, Block, BlockKind, ParaFormat, Rect, Source, TextStyle, Word};
 use glyph_fonts::Face;
 
-use crate::{Line, LineStyle};
+use crate::{Line, LineStyle, PageRead, TableGrid};
 
-pub fn blocks_from_lines(mut lines: Vec<Line>) -> Vec<Block> {
+/// Абзацы из строк одной колонки (вся страница — одна колонка).
+pub fn blocks_from_lines(lines: Vec<Line>) -> Vec<Block> {
+    let face = majority_face(&lines);
+    paragraphs(lines, face, &mut None, None)
+}
+
+/// Абзацы из строк одной области. `page_face` — основное начертание
+/// страницы (жирность — относительно него), `prev_baseline` — базовая
+/// линия последней строки предыдущего абзаца (для промежутков).
+/// `col` — края колонки текста; `None` — по самим строкам.
+fn paragraphs(
+    mut lines: Vec<Line>,
+    page_face: Option<Face>,
+    prev_baseline: &mut Option<f32>,
+    col: Option<(f32, f32)>,
+) -> Vec<Block> {
     lines.retain(|l| !l.text.trim().is_empty());
     if lines.is_empty() {
         return Vec::new();
@@ -41,9 +63,7 @@ pub fn blocks_from_lines(mut lines: Vec<Line>) -> Vec<Block> {
             // Шаг внутри абзаца — до двух высот строки.
             .filter(|&d| d > 0.0 && d < line_h * 2.0),
     );
-    let left = rows.iter().map(|r| r.x).fold(f32::INFINITY, f32::min);
-    let right = rows.iter().map(|r| r.x + r.w).fold(0.0, f32::max);
-    let page_face = majority_face(&rows);
+    let (left, right) = col.unwrap_or_else(|| extent(&rows));
 
     // 3. Абзацы.
     let mut blocks: Vec<Vec<Line>> = Vec::new();
@@ -79,7 +99,6 @@ pub fn blocks_from_lines(mut lines: Vec<Line>) -> Vec<Block> {
         blocks.last_mut().unwrap().push(r.clone());
     }
 
-    let mut prev_baseline: Option<f32> = None;
     blocks
         .into_iter()
         .map(|ls| {
@@ -117,10 +136,10 @@ pub fn blocks_from_lines(mut lines: Vec<Line>) -> Vec<Block> {
             if ls[0].style.x_height > 0.0 {
                 let first = ls[0].style.baseline;
                 format.first_baseline = Some(first);
-                if let (Some(pb), Some(p)) = (prev_baseline, format.line_pitch) {
+                if let (Some(pb), Some(p)) = (*prev_baseline, format.line_pitch) {
                     format.space_before = (first - pb - p).max(0.0);
                 }
-                prev_baseline = Some(ls.last().map_or(first, |l| l.style.baseline));
+                *prev_baseline = Some(ls.last().map_or(first, |l| l.style.baseline));
             }
             Block {
                 kind: if tall && ls.len() <= 2 {
@@ -141,6 +160,290 @@ pub fn blocks_from_lines(mut lines: Vec<Line>) -> Vec<Block> {
             }
         })
         .collect()
+}
+
+/// Собрать страницу: картинки, таблицы, колонки, абзацы — в порядке
+/// чтения.
+pub fn blocks_from_page(read: PageRead) -> Vec<Block> {
+    let PageRead {
+        mut lines,
+        tables,
+        pictures,
+        ..
+    } = read;
+    lines.retain(|l| !l.text.trim().is_empty());
+    let face = majority_face(&lines);
+    let inside = |r: &Rect, l: &Line| {
+        let (cx, cy) = (l.x + l.w / 2.0, l.y + l.h / 2.0);
+        cx >= r.x && cx <= r.x + r.w && cy >= r.y && cy <= r.y + r.h
+    };
+    // 1. Узор картинок — не текст.
+    lines.retain(|l| !pictures.iter().any(|p| inside(&p.rect, l)));
+    let mut items: Vec<Item> = Vec::new();
+    for p in pictures {
+        items.push(Item::Atom(Block {
+            kind: BlockKind::Image { image: p.image },
+            words: Vec::new(),
+            bbox: Some(p.rect),
+            source: Source::Ocr,
+            style: TextStyle::default(),
+            format: ParaFormat::default(),
+        }));
+    }
+    // 2. Таблицы: строки внутри сетки — по ячейкам.
+    for t in tables {
+        let r = Rect {
+            x: t.cols[0],
+            y: t.rows[0],
+            w: t.cols[t.cols.len() - 1] - t.cols[0],
+            h: t.rows[t.rows.len() - 1] - t.rows[0],
+        };
+        let (cells_lines, rest): (Vec<Line>, Vec<Line>) =
+            lines.into_iter().partition(|l| inside(&r, l));
+        lines = rest;
+        items.push(Item::Atom(table_block(&t, r, &cells_lines, face)));
+    }
+    items.extend(lines.into_iter().map(Item::Line));
+    let xh = median(items.iter().filter_map(|i| match i {
+        Item::Line(l) if l.style.x_height > 0.0 => Some(l.style.x_height),
+        _ => None,
+    }))
+    .unwrap_or(10.0);
+    let line_h = median(items.iter().filter_map(|i| match i {
+        Item::Line(l) => Some(l.h),
+        _ => None,
+    }))
+    .unwrap_or(2.0 * xh);
+    // 3. Разрез X-Y и абзацы.
+    let mut prev = None;
+    build(items, xh, line_h, face, &mut prev, None)
+}
+
+/// Строка или готовый блок (таблица, картинка) при разрезе страницы.
+enum Item {
+    Line(Line),
+    Atom(Block),
+}
+
+impl Item {
+    fn rect(&self) -> Rect {
+        match self {
+            Item::Line(l) => l.rect(),
+            Item::Atom(b) => b.bbox.unwrap_or_default(),
+        }
+    }
+}
+
+/// Коридор между колонками — не уже этого (x-высоты).
+const GUTTER_XH: f32 = 2.0;
+/// Горизонтальный разрез — по промежутку больше этой доли высоты строки
+/// (между строками абзаца промежуток меньше, пустая строка — больше).
+const BAND_GAP: f32 = 0.7;
+
+/// Разрезать область и собрать блоки в порядке чтения.
+/// `col` — края колонки, в которой лежит область (полосы колонки
+/// наследуют их: короткие строки подписи меряются по колонке, а не по
+/// себе); `None` — по самой области.
+fn build(
+    items: Vec<Item>,
+    xh: f32,
+    line_h: f32,
+    face: Option<Face>,
+    prev: &mut Option<f32>,
+    col: Option<(f32, f32)>,
+) -> Vec<Block> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let col = col.or_else(|| {
+        let rects: Vec<Rect> = items.iter().map(Item::rect).collect();
+        Some((
+            rects.iter().map(|r| r.x).fold(f32::INFINITY, f32::min),
+            rects.iter().map(|r| r.x + r.w).fold(0.0, f32::max),
+        ))
+    });
+    // Колонки: коридор по x, свободный во всю высоту области.
+    if let Some(cols) = split(&items, true, GUTTER_XH * xh) {
+        let parts = partition(items, &cols, true);
+        if parts.iter().filter(|p| p.len() >= 2).count() >= 2 {
+            let columns: Vec<Vec<Block>> = parts
+                .into_iter()
+                .map(|p| build(p, xh, line_h, face, &mut None, None))
+                .collect();
+            let bbox = columns
+                .iter()
+                .flatten()
+                .filter_map(|b| b.bbox)
+                .reduce(Rect::union);
+            *prev = None;
+            return vec![Block {
+                kind: BlockKind::Columns { columns },
+                words: Vec::new(),
+                bbox,
+                source: Source::Ocr,
+                style: TextStyle::default(),
+                format: ParaFormat::default(),
+            }];
+        }
+        // Коридор отделил одну-две строки (подпись сбоку) — не колонки.
+        return leaf(merge_parts(parts), face, prev, col);
+    }
+    // Полосы сверху вниз по большим промежуткам.
+    if let Some(cuts) = split(&items, false, BAND_GAP * line_h) {
+        let parts = partition(items, &cuts, false);
+        if parts.len() > 1 {
+            return parts
+                .into_iter()
+                .flat_map(|p| build(p, xh, line_h, face, prev, col))
+                .collect();
+        }
+        return leaf(merge_parts(parts), face, prev, col);
+    }
+    leaf(items, face, prev, col)
+}
+
+fn merge_parts(parts: Vec<Vec<Item>>) -> Vec<Item> {
+    parts.into_iter().flatten().collect()
+}
+
+/// Конечная область: абзацы из строк, блоки-атомы на своих местах по y.
+fn leaf(
+    mut items: Vec<Item>,
+    face: Option<Face>,
+    prev: &mut Option<f32>,
+    col: Option<(f32, f32)>,
+) -> Vec<Block> {
+    items.sort_by(|a, b| a.rect().y.total_cmp(&b.rect().y));
+    let mut out = Vec::new();
+    let mut run: Vec<Line> = Vec::new();
+    for it in items {
+        match it {
+            Item::Line(l) => run.push(l),
+            Item::Atom(b) => {
+                out.extend(paragraphs(std::mem::take(&mut run), face, prev, col));
+                *prev = None;
+                out.push(b);
+            }
+        }
+    }
+    out.extend(paragraphs(run, face, prev, col));
+    out
+}
+
+/// Места разреза: середины промежутков между занятыми отрезками (по x
+/// для `vertical`, иначе по y) не уже `min_gap`. `None` — разрезать
+/// негде.
+fn split(items: &[Item], vertical: bool, min_gap: f32) -> Option<Vec<f32>> {
+    let mut spans: Vec<(f32, f32)> = items
+        .iter()
+        .map(|i| {
+            let r = i.rect();
+            if vertical {
+                (r.x, r.x + r.w)
+            } else {
+                (r.y, r.y + r.h)
+            }
+        })
+        .collect();
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut cuts = Vec::new();
+    let mut end = spans[0].1;
+    for &(s, e) in &spans[1..] {
+        if s - end >= min_gap {
+            cuts.push((s + end) / 2.0);
+        }
+        end = end.max(e);
+    }
+    (!cuts.is_empty()).then_some(cuts)
+}
+
+/// Разложить по частям между разрезами (по центру рамки).
+fn partition(items: Vec<Item>, cuts: &[f32], vertical: bool) -> Vec<Vec<Item>> {
+    let mut parts: Vec<Vec<Item>> = (0..=cuts.len()).map(|_| Vec::new()).collect();
+    for it in items {
+        let r = it.rect();
+        let c = if vertical {
+            r.x + r.w / 2.0
+        } else {
+            r.y + r.h / 2.0
+        };
+        let k = cuts.iter().filter(|&&x| c > x).count();
+        parts[k].push(it);
+    }
+    parts.retain(|p| !p.is_empty());
+    parts
+}
+
+/// Таблица: слова строк внутри сетки — по ячейкам (по центру слова).
+fn table_block(t: &TableGrid, r: Rect, lines: &[Line], face: Option<Face>) -> Block {
+    let (nr, nc) = (t.rows.len() - 1, t.cols.len() - 1);
+    let mut cells: Vec<Vec<Vec<(f32, f32, String)>>> = vec![vec![Vec::new(); nc]; nr];
+    let mut words = Vec::new();
+    for l in lines {
+        for w in l.words() {
+            let Some(b) = w.bbox else { continue };
+            let (cx, cy) = (b.x + b.w / 2.0, b.y + b.h / 2.0);
+            let ci = t.cols.iter().filter(|&&x| cx > x).count();
+            let ri = t.rows.iter().filter(|&&y| cy > y).count();
+            if (1..=nc).contains(&ci) && (1..=nr).contains(&ri) {
+                cells[ri - 1][ci - 1].push((b.y, b.x, w.text.clone()));
+            }
+            words.push(w);
+        }
+    }
+    let rows = cells
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|mut c| {
+                    // По строкам, слева направо (строка — до полувысоты).
+                    c.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let mut lines: Vec<Vec<(f32, f32, String)>> = Vec::new();
+                    for w in c {
+                        match lines.last_mut() {
+                            Some(l) if (w.0 - l[0].0).abs() < 1.0 + (r.h / nr as f32) * 0.25 => {
+                                l.push(w)
+                            }
+                            _ => lines.push(vec![w]),
+                        }
+                    }
+                    lines
+                        .into_iter()
+                        .map(|mut l| {
+                            l.sort_by(|a, b| a.1.total_cmp(&b.1));
+                            l.into_iter().map(|w| w.2).collect::<Vec<_>>().join(" ")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect()
+        })
+        .collect();
+    let style = if lines.is_empty() {
+        TextStyle::default()
+    } else {
+        block_style(lines, face)
+    };
+    Block {
+        kind: BlockKind::Table {
+            rows,
+            cols: t.cols.clone(),
+            rows_y: t.rows.clone(),
+        },
+        words,
+        bbox: Some(r),
+        source: Source::Ocr,
+        style,
+        format: ParaFormat::default(),
+    }
+}
+
+/// Края строк по x.
+fn extent(rows: &[Line]) -> (f32, f32) {
+    (
+        rows.iter().map(|r| r.x).fold(f32::INFINITY, f32::min),
+        rows.iter().map(|r| r.x + r.w).fold(0.0, f32::max),
+    )
 }
 
 /// Ширина пробела в x-высотах (у Times и Arial около 0.25 em ≈ 0.55 x).
@@ -325,6 +628,87 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn columns_table_and_picture_in_reading_order() {
+        let mut lines = vec![sl("Заголовок страницы во всю ширину", 100.0, 50.0, 400.0)];
+        // Две колонки 100..280 и 320..500, по три строки.
+        for k in 0..3 {
+            let b = 100.0 + 24.0 * k as f32;
+            lines.push(sl(&format!("левая строка {k}"), 100.0, b, 180.0));
+            lines.push(sl(&format!("правая строка {k}"), 320.0, b, 180.0));
+        }
+        // Таблица 2×2 ниже: 100..500 × 200..260, слова в ячейках.
+        let cell = |t: &str, x: f32, base: f32| {
+            let mut l = sl(t, x, base, 60.0);
+            l.words = vec![Word {
+                text: t.into(),
+                confidence: 1.0,
+                bbox: Some(Rect {
+                    x,
+                    y: base - 15.0,
+                    w: 60.0,
+                    h: 20.0,
+                }),
+            }];
+            l
+        };
+        lines.push(cell("А1", 110.0, 222.0));
+        lines.push(cell("Б1", 310.0, 222.0));
+        lines.push(cell("А2", 110.0, 252.0));
+        lines.push(cell("Б2", 310.0, 252.0));
+        // «Текст» внутри картинки — узор, его быть не должно.
+        lines.push(sl("шум", 120.0, 330.0, 50.0));
+        let read = PageRead {
+            lines,
+            width: 600.0,
+            height: 800.0,
+            tables: vec![TableGrid {
+                cols: vec![100.0, 300.0, 500.0],
+                rows: vec![200.0, 230.0, 260.0],
+            }],
+            pictures: vec![crate::Picture {
+                rect: Rect {
+                    x: 100.0,
+                    y: 300.0,
+                    w: 200.0,
+                    h: 100.0,
+                },
+                image: None,
+            }],
+        };
+        let b = blocks_from_page(read);
+        let kinds: Vec<&str> = b
+            .iter()
+            .map(|b| match &b.kind {
+                BlockKind::Columns { .. } => "колонки",
+                BlockKind::Table { .. } => "таблица",
+                BlockKind::Image { .. } => "картинка",
+                _ => "абзац",
+            })
+            .collect();
+        assert_eq!(kinds, ["абзац", "колонки", "таблица", "картинка"]);
+        let BlockKind::Columns { columns } = &b[1].kind else {
+            unreachable!()
+        };
+        assert_eq!(columns.len(), 2);
+        assert!(
+            b[1].text().starts_with("левая строка 0 левая строка 1"),
+            "{}",
+            b[1].text()
+        );
+        let BlockKind::Table { rows, .. } = &b[2].kind else {
+            unreachable!()
+        };
+        assert_eq!(
+            rows,
+            &vec![
+                vec!["А1".to_string(), "Б1".into()],
+                vec!["А2".into(), "Б2".into()]
+            ]
+        );
+        assert!(!b.iter().any(|b| b.text().contains("шум")));
     }
 
     #[test]

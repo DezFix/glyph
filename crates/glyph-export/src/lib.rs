@@ -4,8 +4,9 @@ use std::fs::File;
 use std::path::Path;
 
 use docx_rs::{
-    AlignmentType, Docx, LineSpacing, LineSpacingType, PageMargin, Paragraph, Run, RunFonts,
-    SpecialIndentType, Table, TableCell, TableRow,
+    AlignmentType, Docx, HeightRule, LineSpacing, LineSpacingType, PageMargin, Paragraph, Pic, Run,
+    RunFonts, SpecialIndentType, Table, TableCell, TableCellMargins, TableLayoutType, TableRow,
+    VAlignType, WidthType,
 };
 use glyph_core::{Align, Block, BlockKind, Document, Error, Page, Rect, Result};
 
@@ -361,48 +362,215 @@ pub fn to_docx(doc: &Document) -> Docx {
     }
     for (i, page) in doc.pages.iter().enumerate() {
         let k = page.pt_per_unit.unwrap_or(1.0);
-        for (j, block) in page.blocks.iter().enumerate() {
+        let left = geometry(page).map_or(0.0, |g| g.left);
+        let ctx = Ctx { k, left };
+        for (j, child) in children(&page.blocks, &ctx).into_iter().enumerate() {
             let new_page = i > 0 && j == 0;
-            let styled = block.style.font.is_some() || block.format.first_baseline.is_some();
-            d = match &block.kind {
-                BlockKind::Table { rows } => d.add_table(Table::new(
-                    rows.iter()
-                        .map(|r| {
-                            TableRow::new(
-                                r.iter()
-                                    .map(|c| {
-                                        TableCell::new().add_paragraph(
-                                            Paragraph::new().add_run(Run::new().add_text(c)),
-                                        )
-                                    })
-                                    .collect(),
-                            )
-                        })
-                        .collect(),
-                )),
-                // Картинки появятся вместе с рендером страниц (PDFium).
-                BlockKind::Image => d,
-                _ if styled => d.add_paragraph(paragraph(block, k).page_break_before(new_page)),
-                BlockKind::Title => d.add_paragraph(
-                    Paragraph::new()
-                        .align(AlignmentType::Center)
-                        .page_break_before(new_page)
-                        .add_run(Run::new().add_text(block.text()).bold().size(32)),
-                ),
-                BlockKind::Heading => d.add_paragraph(
-                    Paragraph::new()
-                        .page_break_before(new_page)
-                        .add_run(Run::new().add_text(block.text()).bold().size(26)),
-                ),
-                BlockKind::Paragraph => d.add_paragraph(
-                    Paragraph::new()
-                        .page_break_before(new_page)
-                        .add_run(Run::new().add_text(block.text())),
-                ),
+            d = match child {
+                Child::P(p) => d.add_paragraph(p.page_break_before(new_page)),
+                Child::T(t) => {
+                    if new_page {
+                        d = d.add_paragraph(Paragraph::new().page_break_before(true));
+                    }
+                    d.add_table(*t)
+                }
             };
         }
     }
     d
+}
+
+/// Масштаб страницы и левый край текста (пункты) — для отступов таблиц и
+/// картинок.
+struct Ctx {
+    k: f32,
+    left: f32,
+}
+
+/// Элемент тела документа Word.
+enum Child {
+    P(Box<Paragraph>),
+    T(Box<Table>),
+}
+
+impl Child {
+    fn p(p: Paragraph) -> Self {
+        Child::P(Box::new(p))
+    }
+}
+
+/// Пункт — 12700 EMU (единиц размеров картинок Word).
+const EMU: f32 = 12700.0;
+
+fn children(blocks: &[Block], ctx: &Ctx) -> Vec<Child> {
+    let k = ctx.k;
+    let mut out = Vec::new();
+    for block in blocks {
+        let styled = block.style.font.is_some() || block.format.first_baseline.is_some();
+        match &block.kind {
+            BlockKind::Table { rows, cols, .. } => {
+                out.push(Child::T(Box::new(table(block, rows, cols, ctx))))
+            }
+            BlockKind::Image { image } => {
+                let (Some(img), Some(r)) = (image, block.bbox) else {
+                    continue;
+                };
+                let Some(png) = png(img) else { continue };
+                let pic = Pic::new_with_dimensions(png, img.width, img.height)
+                    .size((r.w * k * EMU) as u32, (r.h * k * EMU) as u32);
+                let indent = (r.x * k - ctx.left).max(0.0);
+                out.push(Child::p(
+                    Paragraph::new()
+                        .indent(Some(tw(indent)), None, None, None)
+                        .add_run(Run::new().add_image(pic)),
+                ));
+            }
+            BlockKind::Columns { columns } => {
+                out.push(Child::T(Box::new(columns_table(columns, ctx))))
+            }
+            _ if styled => out.push(Child::p(paragraph(block, k))),
+            BlockKind::Title => out.push(Child::p(
+                Paragraph::new()
+                    .align(AlignmentType::Center)
+                    .add_run(Run::new().add_text(block.text()).bold().size(32)),
+            )),
+            BlockKind::Heading => out.push(Child::p(
+                Paragraph::new().add_run(Run::new().add_text(block.text()).bold().size(26)),
+            )),
+            BlockKind::Paragraph => out.push(Child::p(
+                Paragraph::new().add_run(Run::new().add_text(block.text())),
+            )),
+        }
+    }
+    out
+}
+
+/// Картинка в PNG.
+fn png(img: &glyph_core::Image) -> Option<Vec<u8>> {
+    let buf = image::RgbImage::from_raw(img.width, img.height, img.rgb.clone())?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    buf.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some(out.into_inner())
+}
+
+/// Таблица с линейками: ширины столбцов и высоты строк — по сетке.
+fn table(block: &Block, rows: &[Vec<String>], cols: &[f32], ctx: &Ctx) -> Table {
+    let k = ctx.k;
+    let widths: Vec<usize> = cols
+        .windows(2)
+        .map(|w| tw((w[1] - w[0]) * k).max(1) as usize)
+        .collect();
+    let heights: Vec<f32> = match &block.kind {
+        BlockKind::Table { rows_y, .. } => rows_y.windows(2).map(|w| (w[1] - w[0]) * k).collect(),
+        _ => Vec::new(),
+    };
+    let run = |text: &str| {
+        let mut r = Run::new().add_text(text);
+        if let Some(font) = &block.style.font {
+            r = r.fonts(
+                RunFonts::new()
+                    .ascii(font)
+                    .hi_ansi(font)
+                    .cs(font)
+                    .east_asia(font),
+            );
+        }
+        if let Some(size) = block.style.size {
+            r = r.size(((size * k * 2.0).round() as usize).max(2));
+        }
+        r
+    };
+    let trs: Vec<TableRow> = rows
+        .iter()
+        .enumerate()
+        .map(|(ri, r)| {
+            let cells = r
+                .iter()
+                .enumerate()
+                .map(|(ci, c)| {
+                    let mut cell = TableCell::new()
+                        .vertical_align(VAlignType::Center)
+                        .add_paragraph(Paragraph::new().add_run(run(c)));
+                    if let Some(&w) = widths.get(ci) {
+                        cell = cell.width(w, WidthType::Dxa);
+                    }
+                    cell
+                })
+                .collect();
+            let mut row = TableRow::new(cells);
+            if let Some(&h) = heights.get(ri) {
+                row = row.row_height(tw(h) as f32).height_rule(HeightRule::Exact);
+            }
+            row
+        })
+        .collect();
+    let mut t = Table::new(trs)
+        .set_grid(widths)
+        .layout(TableLayoutType::Fixed);
+    if let Some(&x) = cols.first() {
+        let indent = x * k - ctx.left;
+        if indent.abs() > 1.0 {
+            t = t.indent(tw(indent));
+        }
+    }
+    t
+}
+
+/// Колонки — таблица без рамок в одну строку: ячейка на колонку шириной
+/// от её левого края до левого края следующей.
+fn columns_table(columns: &[Vec<Block>], ctx: &Ctx) -> Table {
+    let k = ctx.k;
+    let lefts: Vec<f32> = columns
+        .iter()
+        .map(|c| {
+            c.iter()
+                .filter_map(|b| b.bbox)
+                .map(|r| r.x)
+                .fold(f32::INFINITY, f32::min)
+        })
+        .collect();
+    let right = columns
+        .iter()
+        .flatten()
+        .filter_map(|b| b.bbox)
+        .map(|r| r.x + r.w)
+        .fold(0.0, f32::max);
+    let mut widths = Vec::new();
+    for (i, &l) in lefts.iter().enumerate() {
+        let next = lefts.get(i + 1).copied().unwrap_or(right);
+        widths.push(tw((next - l) * k).max(1) as usize);
+    }
+    let cells: Vec<TableCell> = columns
+        .iter()
+        .zip(&widths)
+        .zip(&lefts)
+        .map(|((blocks, &w), &l)| {
+            let inner = Ctx { k, left: l * k };
+            let mut cell = TableCell::new().width(w, WidthType::Dxa);
+            let kids = children(blocks, &inner);
+            if kids.is_empty() {
+                cell = cell.add_paragraph(Paragraph::new());
+            }
+            for kid in kids {
+                cell = match kid {
+                    Child::P(p) => cell.add_paragraph(*p),
+                    Child::T(t) => cell.add_table(*t),
+                };
+            }
+            cell
+        })
+        .collect();
+    let mut t = Table::without_borders(vec![TableRow::new(cells)])
+        .set_grid(widths)
+        .layout(TableLayoutType::Fixed)
+        .margins(TableCellMargins::new().margin(0, 0, 0, 0));
+    if let Some(&x) = lefts.first() {
+        let indent = x * k - ctx.left;
+        if indent.abs() > 1.0 {
+            t = t.indent(tw(indent));
+        }
+    }
+    t
 }
 
 #[cfg(test)]
@@ -508,5 +676,78 @@ mod tests {
         assert!(json.contains("Times New Roman"));
         assert!(json.contains("11906") && json.contains("16838"), "лист A4");
         assert!(json.contains("1440"), "поле 1 дюйм = 1440 твипов");
+    }
+
+    #[test]
+    fn columns_tables_and_pictures_go_to_docx() {
+        let mut col = para(&["левая колонка"], 72.0, 100.0);
+        col.bbox = Some(Rect {
+            x: 72.0,
+            y: 100.0,
+            w: 200.0,
+            h: 14.0,
+        });
+        let mut col2 = para(&["правая колонка"], 300.0, 100.0);
+        col2.bbox = Some(Rect {
+            x: 300.0,
+            y: 100.0,
+            w: 200.0,
+            h: 14.0,
+        });
+        let blank = |kind| Block {
+            kind,
+            words: Vec::new(),
+            bbox: Some(Rect {
+                x: 72.0,
+                y: 200.0,
+                w: 100.0,
+                h: 50.0,
+            }),
+            source: Source::Ocr,
+            style: TextStyle::default(),
+            format: ParaFormat::default(),
+        };
+        let pic = glyph_core::Image {
+            width: 2,
+            height: 2,
+            rgb: vec![0, 128, 255, 10, 20, 30, 40, 50, 60, 70, 80, 90],
+        };
+        let blocks = vec![
+            para(&["Заголовок"], 72.0, 60.0),
+            blank(BlockKind::Columns {
+                columns: vec![vec![col], vec![col2]],
+            }),
+            blank(BlockKind::Table {
+                rows: vec![vec!["a".into(), "b".into()]],
+                cols: vec![72.0, 172.0, 272.0],
+                rows_y: vec![200.0, 220.0],
+            }),
+            blank(BlockKind::Image {
+                image: Some(std::sync::Arc::new(pic)),
+            }),
+        ];
+        let page = Page {
+            width: 595.28,
+            height: 841.89,
+            blocks,
+            pt_per_unit: Some(1.0),
+            ..Default::default()
+        };
+        let mut buf = std::io::Cursor::new(Vec::new());
+        to_docx(&Document {
+            source: None,
+            pages: vec![page],
+        })
+        .build()
+        .pack(&mut buf)
+        .unwrap();
+        let docx = docx_rs::read_docx(&buf.into_inner()).unwrap();
+        let json = docx.json();
+        assert!(json.contains("левая колонка") && json.contains("правая колонка"));
+        assert!(
+            json.contains("2000"),
+            "столбец таблицы 100 пт = 2000 твипов"
+        );
+        assert_eq!(docx.images.len(), 1, "картинка вложена");
     }
 }

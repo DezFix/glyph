@@ -6,7 +6,7 @@
 //! проверка орфографии ломаются. Здесь такие слова находятся и, если
 //! замена однозначна, предлагается исправление.
 
-use crate::{Document, Source};
+use crate::{Block, Document, Source};
 
 /// Почему слово стоит показать на проверку.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +153,7 @@ pub fn autofix(doc: &mut Document) -> usize {
         .pages
         .iter_mut()
         .flat_map(|p| &mut p.blocks)
+        .flat_map(Block::flatten_mut)
         .filter(|b| b.source == Source::Ocr)
         .flat_map(|b| &mut b.words);
     for w in words {

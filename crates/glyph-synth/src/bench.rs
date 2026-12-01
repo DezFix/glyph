@@ -260,6 +260,107 @@ pub fn run_prep(
     Ok(rows)
 }
 
+/// Замер сложной вёрстки: колонки, таблицы, картинки.
+#[derive(Debug, Clone)]
+pub struct DocRow {
+    pub page: &'static str,
+    pub lang: &'static str,
+    /// Текст в порядке чтения.
+    pub cer: f64,
+    pub wer: f64,
+    /// Колонки: сколько должно быть и сколько найдено (0 — не найдены).
+    pub columns_true: usize,
+    pub columns_found: usize,
+    /// Таблицы: найдена ли, доля ячеек, прочитанных точно.
+    pub tables_true: usize,
+    pub tables_found: usize,
+    pub cells_ok: f64,
+    /// Картинки: пересечение найденной с настоящей к объединению (0–1).
+    pub picture_iou: f64,
+    pub time: Duration,
+}
+
+/// Прогнать страницы с колонками, таблицей и картинкой.
+pub fn run_doc(langs: &[&str]) -> Vec<DocRow> {
+    use glyph_core::BlockKind;
+    let engine = glyph_ocr::default_engine();
+    let spec = PageSpec::default();
+    let mut rows = Vec::new();
+    for (page, lang, parts) in crate::doc::pages() {
+        if !langs.contains(&lang) {
+            continue;
+        }
+        let d = crate::doc::render_doc(&parts, &spec);
+        let started = Instant::now();
+        let Ok(ocr) = engine.recognize_page(&d.image.to_image()) else {
+            continue;
+        };
+        let time = started.elapsed();
+        let got = ocr
+            .blocks
+            .iter()
+            .map(glyph_core::Block::text)
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            );
+        let columns_found = ocr
+            .blocks
+            .iter()
+            .find_map(|b| match &b.kind {
+                BlockKind::Columns { columns } => Some(columns.len()),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let tables: Vec<&Vec<Vec<String>>> = ocr
+            .blocks
+            .iter()
+            .filter_map(|b| match &b.kind {
+                BlockKind::Table { rows, .. } => Some(rows),
+                _ => None,
+            })
+            .collect();
+        let mut cells_ok = 0.0;
+        if let (Some(truth), Some(found)) = (d.tables.first(), tables.first()) {
+            let total: usize = truth.iter().map(Vec::len).sum();
+            let ok = truth
+                .iter()
+                .enumerate()
+                .flat_map(|(r, row)| row.iter().enumerate().map(move |(c, cell)| (r, c, cell)))
+                .filter(|(r, c, cell)| found.get(*r).and_then(|row| row.get(*c)) == Some(cell))
+                .count();
+            cells_ok = ok as f64 / total.max(1) as f64;
+        }
+        let mut picture_iou = 0.0;
+        if let Some(t) = d.pictures.first() {
+            for b in &ocr.blocks {
+                if let (BlockKind::Image { .. }, Some(r)) = (&b.kind, b.bbox) {
+                    let ix = (t.x + t.w).min(r.x + r.w) - t.x.max(r.x);
+                    let iy = (t.y + t.h).min(r.y + r.h) - t.y.max(r.y);
+                    let inter = (ix.max(0.0) * iy.max(0.0)) as f64;
+                    let union = (t.w * t.h + r.w * r.h) as f64 - inter;
+                    picture_iou = f64::max(picture_iou, inter / union);
+                }
+            }
+        }
+        rows.push(DocRow {
+            page,
+            lang,
+            cer: cer(&d.text, &got),
+            wer: wer(&d.text, &got),
+            columns_true: d.columns.first().copied().unwrap_or(0),
+            columns_found,
+            tables_true: d.tables.len(),
+            tables_found: tables.len(),
+            cells_ok,
+            picture_iou,
+            time,
+        });
+    }
+    rows
+}
+
 /// Замер вёрстки: шрифт, кегль, поля и шаг строк, найденные движком,
 /// против того, как страница нарисована.
 #[derive(Debug, Clone)]

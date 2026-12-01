@@ -92,8 +92,22 @@ pub enum BlockKind {
     Title,
     Heading,
     Paragraph,
-    Table { rows: Vec<Vec<String>> },
-    Image,
+    /// Таблица: строки ячеек. `cols` — границы столбцов по x, `rows_y` —
+    /// границы строк по y (единицы страницы, по n+1 штук; пусто —
+    /// неизвестно).
+    Table {
+        rows: Vec<Vec<String>>,
+        cols: Vec<f32>,
+        rows_y: Vec<f32>,
+    },
+    /// Картинка (фото, печать, логотип) — вырезка со страницы.
+    Image {
+        image: Option<Arc<Image>>,
+    },
+    /// Колонки рядом: блоки каждой колонки сверху вниз.
+    Columns {
+        columns: Vec<Vec<Block>>,
+    },
 }
 
 /// Как выглядит текст блока. Размер — в единицах страницы (как рамки),
@@ -168,13 +182,47 @@ impl Block {
         }
     }
 
-    /// Текст блока одной строкой.
+    /// Текст блока одной строкой (у таблицы — строки ячеек, у колонок —
+    /// колонки по очереди, через перевод строки).
     pub fn text(&self) -> String {
-        self.words
-            .iter()
-            .map(|w| w.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" ")
+        match &self.kind {
+            BlockKind::Table { rows, .. } => {
+                rows.iter().map(|r| r.join(" ")).collect::<Vec<_>>().join(
+                    "
+",
+                )
+            }
+            BlockKind::Columns { columns } => columns
+                .iter()
+                .flatten()
+                .map(Block::text)
+                .collect::<Vec<_>>()
+                .join(
+                    "
+",
+                ),
+            _ => self
+                .words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+        }
+    }
+
+    /// Этот блок и все вложенные (в колонках), для обхода слов.
+    pub fn flatten_mut(&mut self) -> Vec<&mut Block> {
+        if !matches!(self.kind, BlockKind::Columns { .. }) {
+            return vec![self];
+        }
+        let BlockKind::Columns { columns } = &mut self.kind else {
+            unreachable!("проверено выше")
+        };
+        columns
+            .iter_mut()
+            .flatten()
+            .flat_map(Block::flatten_mut)
+            .collect()
     }
 
     /// Слова с уверенностью ниже порога — их стоит показать на проверку.
@@ -206,7 +254,11 @@ impl Page {
     /// Умножить все рамки на странице (блоки и слова) на коэффициенты.
     /// OCR выдаёт пиксели картинки, а страница PDF меряется в пунктах.
     pub fn scale_boxes(&mut self, sx: f32, sy: f32) {
-        for b in &mut self.blocks {
+        for b in self.blocks.iter_mut().flat_map(Block::flatten_mut) {
+            if let BlockKind::Table { cols, rows_y, .. } = &mut b.kind {
+                cols.iter_mut().for_each(|x| *x *= sx);
+                rows_y.iter_mut().for_each(|y| *y *= sy);
+            }
             if let Some(r) = &mut b.bbox {
                 *r = r.scale(sx, sy);
             }

@@ -8,6 +8,7 @@
 pub mod bench;
 pub mod corpus;
 mod degrade;
+pub mod doc;
 mod metrics;
 
 use glyph_core::Rect;
@@ -71,7 +72,7 @@ impl Synth {
     }
 }
 
-fn mm_to_px(mm: f32, dpi: f32) -> f32 {
+pub(crate) fn mm_to_px(mm: f32, dpi: f32) -> f32 {
     mm / 25.4 * dpi
 }
 
@@ -179,7 +180,7 @@ pub fn render(text: &str, spec: &PageSpec) -> Synth {
 }
 
 /// Наложить покрытие глифа (0 — пусто, 255 — залито) чёрной краской.
-fn blit(img: &mut Gray, cov: &[u8], gw: usize, gh: usize, gx: i64, gy: i64) {
+pub(crate) fn blit(img: &mut Gray, cov: &[u8], gw: usize, gh: usize, gx: i64, gy: i64) {
     for y in 0..gh {
         let py = gy + y as i64;
         if py < 0 || py >= img.height as i64 {
