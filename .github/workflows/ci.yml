@@ -46,7 +46,7 @@ jobs:
       - name: Package
         shell: pwsh
         run: |
-          Copy-Item target/release/glyph.exe, target/release/glyph-app.exe, README.md, LICENSE dist/
+          Copy-Item target/release/glyph.exe, target/release/glyph-app.exe, README.md, README.ru.md, LICENSE dist/
           Compress-Archive -Path dist/* -DestinationPath glyph-${{ github.ref_name }}-windows-x64.zip
       - uses: softprops/action-gh-release@v2
         with:

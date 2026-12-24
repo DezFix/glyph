@@ -23,4 +23,6 @@ with tempfile.TemporaryDirectory() as tmp:
         src = t.extractfile(member)
         with open(os.path.join(dist, os.path.basename(member)), "wb") as dst:
             shutil.copyfileobj(src, dst)
+# На серверах GitHub вывод в Windows идёт в cp1252, кириллица в неё не помещается.
+sys.stdout.reconfigure(encoding="utf-8")
 print("готово:", os.path.abspath(dist))
